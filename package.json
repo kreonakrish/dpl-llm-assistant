@@ -1,0 +1,121 @@
+{
+  "name": "dpl-llm-assistant",
+  "displayName": "DPL LLM Assistant",
+  "description": "AI-powered coding assistant with agentic capabilities — connects to your own LLM deployment",
+  "version": "0.1.0",
+  "publisher": "dpl",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": ["AI", "Programming Languages", "Other"],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "dpl-assistant",
+          "title": "DPL Assistant",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "dpl-assistant": [
+        {
+          "type": "webview",
+          "id": "dpl-assistant.chat",
+          "name": "Chat"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "dpl-assistant.openChat",
+        "title": "DPL: Open Chat"
+      },
+      {
+        "command": "dpl-assistant.setToken",
+        "title": "DPL: Set API Token"
+      },
+      {
+        "command": "dpl-assistant.configure",
+        "title": "DPL: Configure API Endpoint"
+      },
+      {
+        "command": "dpl-assistant.addFileContext",
+        "title": "DPL: Add File to Context"
+      },
+      {
+        "command": "dpl-assistant.addSelectionContext",
+        "title": "DPL: Add Selection to Context"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "dpl-assistant.addFileContext",
+          "group": "dpl"
+        },
+        {
+          "command": "dpl-assistant.addSelectionContext",
+          "when": "editorHasSelection",
+          "group": "dpl"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "DPL LLM Assistant",
+      "properties": {
+        "dpl-assistant.apiBaseUrl": {
+          "type": "string",
+          "default": "",
+          "description": "Base URL of the LLM API endpoint"
+        },
+        "dpl-assistant.deploymentId": {
+          "type": "string",
+          "default": "",
+          "description": "Deployment ID for the LLM model"
+        },
+        "dpl-assistant.modelName": {
+          "type": "string",
+          "default": "gpt-4",
+          "enum": ["gpt-4", "gpt-4o", "gpt-4-turbo", "sonnet-4", "sonnet-3.5"],
+          "description": "Model to use for completions"
+        },
+        "dpl-assistant.maxIterations": {
+          "type": "number",
+          "default": 15,
+          "description": "Maximum agentic loop iterations per request"
+        },
+        "dpl-assistant.streamingEnabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Use streaming API endpoint"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "webpack --mode production",
+    "watch": "webpack --mode development --watch",
+    "dev": "webpack --mode development --watch",
+    "package": "vsce package",
+    "lint": "eslint src --ext ts"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@types/vscode": "^1.85.0",
+    "@typescript-eslint/eslint-plugin": "^7.0.0",
+    "@typescript-eslint/parser": "^7.0.0",
+    "eslint": "^8.56.0",
+    "ts-loader": "^9.5.1",
+    "typescript": "^5.3.3",
+    "webpack": "^5.89.0",
+    "webpack-cli": "^5.1.4"
+  },
+  "dependencies": {}
+}
