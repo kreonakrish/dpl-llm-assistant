@@ -2,7 +2,7 @@
   "name": "dpl-llm-assistant",
   "displayName": "DPL LLM Assistant",
   "description": "AI-powered coding assistant with agentic capabilities — connects to your own LLM deployment or GitHub Copilot",
-  "version": "0.2.0",
+  "version": "0.2.3",
   "publisher": "dpl",
   "license": "MIT",
   "repository": {
@@ -76,6 +76,10 @@
       {
         "command": "dpl-assistant.configureMCP",
         "title": "DPL: Configure MCP Servers"
+      },
+      {
+        "command": "dpl-assistant.configureTools",
+        "title": "DPL: Configure Tools"
       }
     ],
     "menus": {
@@ -190,6 +194,27 @@
           "type": "string",
           "default": "",
           "description": "Bitbucket server base URL"
+        },
+        "dpl-assistant.enabledTools": {
+          "type": ["array", "null"],
+          "default": null,
+          "description": "Tools exposed to the chat agent. Set to null (the default) to enable all tools. Use the 'DPL: Configure Tools' command to edit this list via a UI.",
+          "items": { "type": "string" }
+        },
+        "dpl-assistant.autoApproveChanges": {
+          "type": "boolean",
+          "default": false,
+          "description": "If true, file edits/writes are accepted automatically. If false, changes are grouped at the end of a response so you can review, view diffs, and accept or reject each file."
+        },
+        "dpl-assistant.compactionBudgetTokens": {
+          "type": "number",
+          "default": 32000,
+          "description": "Target token budget for the conversation sent to the LLM. When the estimated size exceeds 75% of this, the orchestrator auto-compacts older messages (shrinks tool output blocks first, then summarizes earlier turns)."
+        },
+        "dpl-assistant.compactionKeepRecent": {
+          "type": "number",
+          "default": 10,
+          "description": "Number of most-recent messages preserved verbatim during compaction."
         }
       }
     }

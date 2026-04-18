@@ -3,6 +3,7 @@ import { ChatViewProvider } from './chat/ChatViewProvider';
 import { ToolRegistry } from './tools/ToolRegistry';
 import { FileReadTool } from './tools/FileReadTool';
 import { FileEditTool } from './tools/FileEditTool';
+import { FileEditMultiTool } from './tools/FileEditMultiTool';
 import { FileWriteTool } from './tools/FileWriteTool';
 import { GrepTool } from './tools/GrepTool';
 import { GlobTool } from './tools/GlobTool';
@@ -27,6 +28,11 @@ import { BitbucketContextProvider } from './context/providers/BitbucketContextPr
 import { ConfluenceContextProvider } from './context/providers/ConfluenceContextProvider';
 import { WebContextProvider } from './context/providers/WebContextProvider';
 import { DiffProvider } from './tools/DiffProvider';
+import { PendingChangesManager } from './tools/PendingChangesManager';
+import { ToolConfigPanel } from './tools/ToolConfigPanel';
+import { Compactor } from './orchestrator/Compactor';
+import { PlanStore } from './orchestrator/PlanStore';
+import { PlanSetTool, PlanUpdateStepTool } from './tools/PlanTools';
 
 let chatViewProvider: ChatViewProvider;
 let mcpManager: MCPManager;
@@ -60,15 +66,38 @@ export function activate(context: vscode.ExtensionContext) {
   // ===== Diff Provider =====
   const diffProvider = DiffProvider.register(context);
 
+  // ===== Pending changes (review/accept/reject) =====
+  const pendingChanges = new PendingChangesManager(workspaceRoot, diffProvider);
+
   // ===== Tools =====
   const toolRegistry = new ToolRegistry();
   toolRegistry.register(new FileReadTool(workspaceRoot));
-  toolRegistry.register(new FileEditTool(workspaceRoot, diffProvider));
-  toolRegistry.register(new FileWriteTool(workspaceRoot, diffProvider));
+  toolRegistry.register(new FileEditTool(workspaceRoot, diffProvider, pendingChanges));
+  toolRegistry.register(new FileEditMultiTool(workspaceRoot, diffProvider, pendingChanges));
+  toolRegistry.register(new FileWriteTool(workspaceRoot, diffProvider, pendingChanges));
   toolRegistry.register(new GrepTool(workspaceRoot));
   toolRegistry.register(new GlobTool(workspaceRoot));
   toolRegistry.register(new ListFilesTool(workspaceRoot));
   toolRegistry.register(new BashTool(workspaceRoot));
+
+  // Plan tools (todo/checklist)
+  const planStore = new PlanStore();
+  toolRegistry.register(new PlanSetTool(planStore));
+  toolRegistry.register(new PlanUpdateStepTool(planStore));
+
+  // Apply enabled-tools filter from user settings
+  function applyEnabledToolsFromConfig(): void {
+    const raw = vscode.workspace.getConfiguration('dpl-assistant').get<string[] | null>('enabledTools', null);
+    toolRegistry.setEnabledTools(Array.isArray(raw) ? raw : null);
+  }
+  applyEnabledToolsFromConfig();
+  context.subscriptions.push(
+    vscode.workspace.onDidChangeConfiguration(e => {
+      if (e.affectsConfiguration('dpl-assistant.enabledTools')) {
+        applyEnabledToolsFromConfig();
+      }
+    }),
+  );
 
   // ===== MCP =====
   mcpManager = new MCPManager(toolRegistry);
@@ -80,12 +109,16 @@ export function activate(context: vscode.ExtensionContext) {
   const skillRegistry = new SkillRegistry(context);
   skillRegistry.loadFromWorkspace(workspaceRoot);
 
-  // ===== Orchestrator =====
-  const agentLoop = new AgentLoop(providerRegistry, toolRegistry, memoryStore, contextManager);
-
-  // ===== History =====
+  // ===== History + Compactor + Session =====
   const historyStore = new ChatHistoryStore(context);
-  const sessionManager = new SessionManager(historyStore);
+  const sessionManager = new SessionManager(historyStore, context);
+  const compactor = new Compactor(providerRegistry);
+
+  // ===== Orchestrator =====
+  const agentLoop = new AgentLoop(
+    providerRegistry, toolRegistry, memoryStore, contextManager,
+    compactor, planStore,
+  );
 
   // ===== Status Bar Items =====
   const providerStatusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
@@ -122,7 +155,7 @@ export function activate(context: vscode.ExtensionContext) {
   // ===== Chat View =====
   chatViewProvider = new ChatViewProvider(
     context.extensionUri, agentLoop, contextManager, providerRegistry,
-    sessionManager, agentRegistry, skillRegistry,
+    sessionManager, agentRegistry, skillRegistry, pendingChanges, planStore,
   );
   context.subscriptions.push(
     vscode.window.registerWebviewViewProvider('dpl-assistant.chat', chatViewProvider),
@@ -236,7 +269,6 @@ export function activate(context: vscode.ExtensionContext) {
     }),
 
     vscode.commands.registerCommand('dpl-assistant.newChat', () => {
-      agentLoop.clearHistory();
       contextManager.clear();
       sessionManager.endSession();
     }),
@@ -255,6 +287,10 @@ export function activate(context: vscode.ExtensionContext) {
         contextManager.addSelection(editor.document.uri.fsPath, editor.selection.start.line + 1, editor.document.getText(editor.selection));
         chatViewProvider.refreshContext();
       }
+    }),
+
+    vscode.commands.registerCommand('dpl-assistant.configureTools', () => {
+      ToolConfigPanel.show(context, toolRegistry);
     }),
 
     vscode.commands.registerCommand('dpl-assistant.configureMCP', async () => {

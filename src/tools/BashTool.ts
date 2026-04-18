@@ -4,6 +4,8 @@ import { ITool, ToolResult } from './ToolRegistry';
 export class BashTool implements ITool {
   definition = {
     name: 'bash',
+    displayName: 'Run shell commands',
+    category: 'execute' as const,
     description: 'Execute a shell command and return its output. Use for build, test, git, and other system commands. Commands run in the workspace root.',
     parameters: {
       command: { type: 'string', description: 'The shell command to execute' },

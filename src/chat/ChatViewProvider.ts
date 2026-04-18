@@ -5,10 +5,14 @@ import { ProviderRegistry } from '../providers/ProviderRegistry';
 import { SessionManager } from '../orchestrator/SessionManager';
 import { AgentRegistry } from '../agents/AgentRegistry';
 import { SkillRegistry } from '../agents/SkillRegistry';
+import { PendingChangesManager } from '../tools/PendingChangesManager';
+import { PlanStore } from '../orchestrator/PlanStore';
 import { AgentMode } from '../types';
 
 export class ChatViewProvider implements vscode.WebviewViewProvider {
   private webviewView?: vscode.WebviewView;
+  private pendingDisposable?: vscode.Disposable;
+  private planDisposable?: vscode.Disposable;
 
   constructor(
     private extensionUri: vscode.Uri,
@@ -18,6 +22,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     private sessionManager: SessionManager,
     private agentRegistry: AgentRegistry,
     private skillRegistry: SkillRegistry,
+    private pendingChanges: PendingChangesManager,
+    private planStore: PlanStore,
   ) {}
 
   resolveWebviewView(webviewView: vscode.WebviewView): void {
@@ -35,9 +41,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             this.agentLoop.abort();
             break;
           case 'newChat':
-            this.agentLoop.clearHistory();
+            this.planStore.setActiveSession(undefined);
             this.contextManager.clear();
             this.sessionManager.endSession();
+            this.pendingChanges.clearSilent();
+            this.post('plan', { plan: { steps: [], updatedAt: Date.now() } });
             this.post('clear', {});
             break;
           case 'changeProvider': {
@@ -67,7 +75,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
             break;
           case 'restoreSession': {
             const events = this.sessionManager.restoreSession(msg.id);
-            this.agentLoop.clearHistory();
+            const state = this.sessionManager.getCurrentState();
+            this.planStore.setActiveSession(state);
+            this.post('plan', { plan: state?.plan || { steps: [], updatedAt: 0 } });
             this.post('restore', { events });
             break;
           }
@@ -78,10 +88,40 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           case 'requestState':
             await this.sendState();
             break;
+          case 'configureTools':
+            vscode.commands.executeCommand('dpl-assistant.configureTools');
+            break;
+          case 'acceptChange':
+            this.pendingChanges.accept(msg.filePath);
+            break;
+          case 'rejectChange':
+            await this.pendingChanges.reject(msg.filePath);
+            break;
+          case 'acceptAllChanges':
+            this.pendingChanges.acceptAll();
+            break;
+          case 'rejectAllChanges':
+            await this.pendingChanges.rejectAll();
+            break;
+          case 'viewDiff':
+            await this.pendingChanges.showDiff(msg.filePath);
+            break;
         }
       } catch (err: any) {
         this.post('error', { text: err.message });
       }
+    });
+
+    // Live-update the review panel as changes are registered/accepted/rejected
+    this.pendingDisposable?.dispose();
+    this.pendingDisposable = this.pendingChanges.onChange(changes => {
+      this.post('pendingChanges', { changes });
+    });
+
+    // Live-update the plan widget as the agent calls plan_set / plan_update_step
+    this.planDisposable?.dispose();
+    this.planDisposable = this.planStore.onChange((_sid, plan) => {
+      this.post('plan', { plan });
     });
 
     setTimeout(() => this.sendState(), 150);
@@ -166,6 +206,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       selectedModel: this.providerRegistry.selectedModel,
       authenticated: authed,
     });
+    const state = this.sessionManager.getCurrentState();
+    if (state) this.post('plan', { plan: state.plan });
   }
 
   private async handleSend(text: string, mode: AgentMode): Promise<void> {
@@ -187,14 +229,19 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     if (!this.sessionManager.sessionId) {
       this.sessionManager.startSession(actualMode, this.providerRegistry.getActiveId(), this.providerRegistry.selectedModel || 'default');
     }
+    const state = this.sessionManager.ensureState();
+    this.planStore.setActiveSession(state);
     this.sessionManager.recordEvent({ type: 'user', content: text });
     this.post('startResponse', {});
+    // Clear any leftover stats UI from the previous turn; pending changes
+    // from prior turns are kept until the user explicitly accepts/rejects.
+    this.post('stats', { files: [] });
 
     // Track file change stats
     const fileStats = new Map<string, { added: number; removed: number }>();
 
     try {
-      await this.agentLoop.run(actualMessage, actualMode, (event: AgentEvent) => {
+      await this.agentLoop.run(actualMessage, actualMode, state, (event: AgentEvent) => {
         if (event.type === 'tool_call') this.sessionManager.recordEvent({ type: 'tool_call', tool: event.toolName, args: event.toolArgs });
         else if (event.type === 'tool_result') {
           this.sessionManager.recordEvent({ type: 'tool_result', tool: event.toolName, content: event.content, success: !event.content.startsWith('Error:') });
@@ -229,7 +276,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       this.post('event', { eventType: 'error', content: err.message });
     }
 
-    this.post('endResponse', {});
+    // If auto-approve is on, silently accept any changes made this turn.
+    const autoApprove = vscode.workspace.getConfiguration('dpl-assistant').get<boolean>('autoApproveChanges', false);
+    if (autoApprove && this.pendingChanges.count() > 0) {
+      this.pendingChanges.acceptAll();
+    }
+
+    // Persist LLM state so restoreSession() can rehydrate full context.
+    this.sessionManager.persistState();
+
+    this.post('endResponse', { pendingChanges: this.pendingChanges.list() });
   }
 
   private post(type: string, data: any): void {
@@ -256,6 +312,24 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       '.m.assistant{padding:4px 0}',
       '.m.assistant pre{background:var(--vscode-textCodeBlock-background);padding:8px;border-radius:4px;overflow-x:auto;margin:4px 0;font-size:12px}',
       '.m.assistant code{font-family:var(--vscode-editor-font-family,monospace);font-size:12px}',
+      // Turn wrapper + activity (Copilot-style collapsible reasoning)
+      '.turn{margin-bottom:14px}',
+      '.act{margin:2px 0 6px;border:1px solid var(--vscode-panel-border);border-radius:6px;background:transparent;overflow:hidden}',
+      '.act.empty{display:none}',
+      '.act-hdr{display:flex;align-items:center;gap:6px;padding:4px 10px;cursor:pointer;font-size:11px;color:var(--vscode-descriptionForeground);user-select:none}',
+      '.act-hdr:hover{background:var(--vscode-toolbar-hoverBackground)}',
+      '.act-caret{display:inline-block;width:10px;font-size:9px;transition:transform .12s;opacity:.7}',
+      '.act.open .act-caret{transform:rotate(90deg)}',
+      '.act-sum{flex:1;display:flex;align-items:center;gap:6px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}',
+      '.act-sum .dot{display:inline-block;width:4px;height:4px;border-radius:50%;background:var(--vscode-descriptionForeground);opacity:.5}',
+      '.act-sum b{color:var(--vscode-foreground);font-weight:500}',
+      '.act-sum .spin{display:inline-block;width:10px;height:10px;border:1.5px solid var(--vscode-descriptionForeground);border-top-color:transparent;border-radius:50%;animation:sp 1s linear infinite}',
+      '@keyframes sp{to{transform:rotate(360deg)}}',
+      '.act-body{display:none;padding:4px 8px 6px;border-top:1px solid var(--vscode-panel-border);background:var(--vscode-editor-background)}',
+      '.act.open .act-body{display:block}',
+      '.act-body .m.assistant{font-size:12px;opacity:.85;padding:2px 2px;margin-bottom:6px;border-left:2px solid var(--vscode-panel-border);padding-left:8px}',
+      '.act-body .tc{margin:4px 0}',
+      '.act-body .think{margin:4px 0}',
       // Tool calls
       '.tc{margin:4px 0;border:1px solid var(--vscode-panel-border);border-radius:4px;overflow:hidden}',
       '.tch{display:flex;align-items:center;gap:4px;padding:5px 8px;font-size:12px;cursor:pointer;color:var(--vscode-descriptionForeground)}',
@@ -315,11 +389,58 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       '.sf .plus{color:var(--vscode-testing-iconPassed)}',
       '.sf .minus{color:var(--vscode-testing-iconFailed)}',
       '.stats-summary{font-weight:600;color:var(--vscode-foreground);margin-right:4px}',
+      // Review-changes panel
+      '.review{margin:8px 0;border:1px solid var(--vscode-panel-border);border-radius:6px;background:var(--vscode-editor-background);overflow:hidden}',
+      '.review-hdr{display:flex;align-items:center;gap:6px;padding:6px 10px;font-size:12px;font-weight:600;background:var(--vscode-sideBarSectionHeader-background,var(--vscode-editor-background));border-bottom:1px solid var(--vscode-panel-border)}',
+      '.review-hdr .sp{flex:1}',
+      '.review-hdr .mini{font-size:11px;font-weight:500;padding:2px 8px;border-radius:3px;cursor:pointer;border:1px solid var(--vscode-panel-border);background:transparent;color:var(--vscode-foreground);font-family:inherit}',
+      '.review-hdr .mini:hover{background:var(--vscode-toolbar-hoverBackground)}',
+      '.review-hdr .mini.accept{background:var(--vscode-button-background);color:var(--vscode-button-foreground);border-color:transparent}',
+      '.review-hdr .mini.accept:hover{background:var(--vscode-button-hoverBackground)}',
+      '.review-hdr .mini.reject{color:var(--vscode-errorForeground)}',
+      '.rfile{display:flex;align-items:center;gap:6px;padding:5px 10px;border-top:1px solid var(--vscode-panel-border);font-size:12px}',
+      '.rfile:first-of-type{border-top:none}',
+      '.rfile:hover{background:var(--vscode-list-hoverBackground)}',
+      '.rfile .rname{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer}',
+      '.rfile .rname:hover{text-decoration:underline}',
+      '.rfile .rkind{font-size:10px;padding:1px 5px;border-radius:3px;background:var(--vscode-badge-background);color:var(--vscode-badge-foreground);text-transform:uppercase}',
+      '.rfile .rstats{font-size:11px}',
+      '.rfile .rstats .plus{color:var(--vscode-testing-iconPassed)}',
+      '.rfile .rstats .minus{color:var(--vscode-testing-iconFailed)}',
+      '.rfile .rbtn{background:none;border:none;cursor:pointer;padding:2px 5px;border-radius:3px;color:var(--vscode-foreground);font-size:13px;opacity:.7;font-family:inherit}',
+      '.rfile .rbtn:hover{background:var(--vscode-toolbar-hoverBackground);opacity:1}',
+      '.rfile .rbtn.ok{color:var(--vscode-testing-iconPassed)}',
+      '.rfile .rbtn.no{color:var(--vscode-errorForeground)}',
+      // Plan widget (todo checklist)
+      '.plan{display:none;border-bottom:1px solid var(--vscode-panel-border);background:var(--vscode-sideBarSectionHeader-background,var(--vscode-editor-background));flex-shrink:0;font-size:12px}',
+      '.plan.show{display:block}',
+      '.plan-hdr{display:flex;align-items:center;gap:6px;padding:5px 10px;cursor:pointer;user-select:none}',
+      '.plan-hdr:hover{background:var(--vscode-toolbar-hoverBackground)}',
+      '.plan-caret{display:inline-block;width:10px;font-size:9px;transition:transform .12s;opacity:.7}',
+      '.plan.open .plan-caret{transform:rotate(90deg)}',
+      '.plan-title{font-weight:600;font-size:11px;text-transform:uppercase;letter-spacing:.4px;color:var(--vscode-descriptionForeground)}',
+      '.plan-sum{flex:1;color:var(--vscode-foreground);font-size:11px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}',
+      '.plan-bar{flex-shrink:0;width:60px;height:4px;background:var(--vscode-panel-border);border-radius:2px;overflow:hidden}',
+      '.plan-bar-fill{height:100%;background:var(--vscode-progressBar-background,var(--vscode-textLink-foreground));transition:width .2s}',
+      '.plan-body{display:none;padding:2px 10px 6px}',
+      '.plan.open .plan-body{display:block}',
+      '.pstep{display:flex;align-items:flex-start;gap:6px;padding:3px 2px;font-size:12px;line-height:1.35}',
+      '.pstep .pi{flex-shrink:0;width:14px;display:inline-flex;align-items:center;justify-content:center;margin-top:1px}',
+      '.pstep.done{opacity:.6;text-decoration:line-through}',
+      '.pstep.prog{color:var(--vscode-foreground)}',
+      '.pstep.prog .pi{color:var(--vscode-textLink-foreground)}',
+      '.pstep.cancel{opacity:.5;text-decoration:line-through;color:var(--vscode-errorForeground)}',
+      // Notes (compactor etc.)
+      '.note{margin:6px 0;padding:4px 8px;font-size:11px;color:var(--vscode-descriptionForeground);background:var(--vscode-editor-background);border-left:2px solid var(--vscode-textLink-foreground);border-radius:3px;opacity:.85}',
+      // Live thinking stream
+      '.think.live::after{content:"\u258C";animation:blink 1s steps(2) infinite;margin-left:2px}',
+      '@keyframes blink{50%{opacity:0}}',
       '</style></head><body>',
 
       // Header
       '<div class="hdr">',
       '  <b>Chat</b><span class="sp"></span>',
+      '  <button class="ib" id="toolsBtn" title="Configure Tools">&#9881;</button>',
       '  <button class="ib" id="histBtn" title="History">&#9776;</button>',
       '  <button class="ib" id="newBtn" title="New Chat" style="font-size:16px">+</button>',
       '</div>',
@@ -332,6 +453,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
 
       // Stats bar
       '<div class="statsbar" id="statsbar"></div>',
+
+      // Plan widget
+      '<div class="plan" id="plan">',
+      '  <div class="plan-hdr" id="planHdr">',
+      '    <span class="plan-caret">\u25B8</span>',
+      '    <span class="plan-title">Plan</span>',
+      '    <span class="plan-sum" id="planSum"></span>',
+      '    <span class="plan-bar"><span class="plan-bar-fill" id="planBar"></span></span>',
+      '  </div>',
+      '  <div class="plan-body" id="planBody"></div>',
+      '</div>',
 
       // Messages
       '<div id="msgs">',
@@ -358,6 +490,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       '      <option value="plan">Plan</option>',
       '      <option value="debug">Debug</option>',
       '    </select>',
+      '    <button class="pill" id="toolsPill" title="Configure Tools">&#128295; Tools</button>',
       '  </div>',
       '</div>',
 
@@ -382,7 +515,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       'var modeSelect=document.getElementById("modeSelect");',
       'var sdot=document.getElementById("sdot");',
       'var statsbar=document.getElementById("statsbar");',
+      'var planEl=document.getElementById("plan");',
+      'var planHdr=document.getElementById("planHdr");',
+      'var planSum=document.getElementById("planSum");',
+      'var planBar=document.getElementById("planBar");',
+      'var planBody=document.getElementById("planBody");',
       'var running=false,curS=null,sBuf="";',
+      'var curTurn=null;',
+      'var liveThink=null;',
       '',
       // Request initial state
       'V.postMessage({command:"requestState"});',
@@ -394,6 +534,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       'document.getElementById("closeHist").onclick=function(){spanel.classList.remove("open")};',
       'document.getElementById("newBtn").onclick=function(){V.postMessage({command:"newChat"})};',
       'document.getElementById("ctxBtn").onclick=function(){V.postMessage({command:"addContext"})};',
+      'document.getElementById("toolsBtn").onclick=function(){V.postMessage({command:"configureTools"})};',
+      'document.getElementById("toolsPill").onclick=function(){V.postMessage({command:"configureTools"})};',
       'sendBtn.onclick=doSend;',
       'stopBtn.onclick=function(){V.postMessage({command:"abort"})};',
       'inp.onkeydown=function(e){if(e.key==="Enter"&&(e.ctrlKey||e.metaKey))doSend()};',
@@ -415,19 +557,56 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       '',
       'function addMsg(r,c){var d=document.createElement("div");d.className="m "+r;if(r==="assistant")d.innerHTML=md(c);else d.textContent=c;msgs.appendChild(d);msgs.scrollTop=msgs.scrollHeight;return d}',
       '',
+      // ===== Turn + Activity helpers =====
+      'function startTurn(){',
+      '  var t=document.createElement("div");t.className="turn";',
+      '  var act=document.createElement("div");act.className="act empty";',
+      '  var hdr=document.createElement("div");hdr.className="act-hdr";',
+      '  hdr.innerHTML=\'<span class="act-caret">\u25B8</span><span class="act-sum"><span class="spin"></span> <b>Working</b></span>\';',
+      '  hdr.onclick=function(){act.classList.toggle("open")};',
+      '  var body=document.createElement("div");body.className="act-body";',
+      '  act.appendChild(hdr);act.appendChild(body);t.appendChild(act);',
+      '  msgs.appendChild(t);',
+      '  var turn={el:t,act:act,hdr:hdr,body:body,sum:hdr.querySelector(".act-sum"),toolCount:0,toolNames:[],thinkCount:0,narrCount:0,start:Date.now(),done:false};',
+      '  return turn;',
+      '}',
+      '',
+      'function ensureTurn(){if(!curTurn)curTurn=startTurn();return curTurn}',
+      '',
+      'function activityShow(t){t.act.classList.remove("empty")}',
+      '',
+      'function updateActSummary(t){',
+      '  if(!t)return;',
+      '  var parts=[];',
+      '  if(t.toolCount>0){var uniq=[];t.toolNames.forEach(function(n){if(uniq.indexOf(n)===-1)uniq.push(n)});',
+      '    parts.push("Used "+t.toolCount+" tool"+(t.toolCount>1?"s":"")+(uniq.length?" ("+uniq.slice(0,3).join(", ")+(uniq.length>3?", \u2026":"")+")":""));}',
+      '  if(t.thinkCount>0)parts.push("Thought "+t.thinkCount+"\u00d7");',
+      '  var dur=Math.max(0,Math.round((Date.now()-t.start)/1000));',
+      '  if(dur>0)parts.push(dur+"s");',
+      '  var html=t.done?\'<b>\u2713 \'+(parts.length?esc(parts.join(" \u00b7 ")):"Done")+\'</b>\':\'<span class="spin"></span> <b>Working\u2026</b>\'+(parts.length?\' <span class="dot"></span> <span>\'+esc(parts.join(" \u00b7 "))+\'</span>\':\'\');',
+      '  t.sum.innerHTML=html;',
+      '}',
+      '',
+      'function finalizeTurn(t){if(!t||t.done)return;t.done=true;updateActSummary(t)}',
+      '',
       'function addTC(n,a){',
+      '  var t=ensureTurn();',
       '  var d=document.createElement("div");d.className="tc";',
       '  var hdr=document.createElement("div");hdr.className="tch";',
       '  hdr.innerHTML="<b>"+esc(n)+"</b> <span class=\\"ldots\\"></span>";',
       '  var body=document.createElement("div");body.className="tcb";',
       '  body.innerHTML="<pre>"+esc(a||"")+"</pre>";',
-      '  hdr.onclick=function(){body.classList.toggle("open")};',
+      '  hdr.onclick=function(e){e.stopPropagation();body.classList.toggle("open")};',
       '  d.appendChild(hdr);d.appendChild(body);',
-      '  msgs.appendChild(d);msgs.scrollTop=msgs.scrollHeight;',
+      '  t.body.appendChild(d);',
+      '  t.toolCount++;t.toolNames.push(n);',
+      '  activityShow(t);updateActSummary(t);',
+      '  msgs.scrollTop=msgs.scrollHeight;',
       '}',
       '',
       'function addTR(n,c,ok){',
-      '  var cs=msgs.querySelectorAll(".tc");',
+      '  var root=curTurn?curTurn.body:msgs;',
+      '  var cs=root.querySelectorAll(".tc");',
       '  for(var i=cs.length-1;i>=0;i--){',
       '    var b=cs[i].querySelector(".tch b");',
       '    if(b&&b.textContent===n){',
@@ -441,15 +620,98 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       '  msgs.scrollTop=msgs.scrollHeight;',
       '}',
       '',
-      'function addThink(c){var d=document.createElement("div");d.className="think";d.textContent=c;msgs.appendChild(d);msgs.scrollTop=msgs.scrollHeight}',
+      'function addThink(c){',
+      '  var t=ensureTurn();',
+      '  var d=document.createElement("div");d.className="think";d.textContent=c;',
+      '  t.body.appendChild(d);',
+      '  t.thinkCount++;activityShow(t);updateActSummary(t);',
+      '  msgs.scrollTop=msgs.scrollHeight;',
+      '}',
+      '',
+      // Plan widget
+      'planHdr.onclick=function(){planEl.classList.toggle("open")};',
+      'function renderPlan(plan){',
+      '  if(!plan||!plan.steps||plan.steps.length===0){planEl.classList.remove("show","open");planBody.innerHTML="";planSum.textContent="";planBar.style.width="0%";return}',
+      '  var steps=plan.steps;',
+      '  var done=0,prog=0;',
+      '  steps.forEach(function(s){if(s.status==="completed")done++;else if(s.status==="in_progress")prog++});',
+      '  var pct=steps.length?Math.round((done/steps.length)*100):0;',
+      '  planBar.style.width=pct+"%";',
+      '  var active=steps.find(function(s){return s.status==="in_progress"});',
+      '  planSum.textContent=(active?active.text:(done===steps.length?"All steps complete":steps.length+" step"+(steps.length>1?"s":"")))+" \u00b7 "+done+"/"+steps.length;',
+      '  var html="";',
+      '  steps.forEach(function(s,i){',
+      '    var cls=s.status==="completed"?"done":s.status==="in_progress"?"prog":s.status==="cancelled"?"cancel":"";',
+      '    var icon=s.status==="completed"?"\u2713":s.status==="in_progress"?"\u25B6":s.status==="cancelled"?"\u2717":"\u25CB";',
+      '    html+="<div class=\\"pstep "+cls+"\\"><span class=\\"pi\\">"+icon+"</span><span>"+(i+1)+". "+esc(s.text)+"</span></div>";',
+      '  });',
+      '  planBody.innerHTML=html;',
+      '  planEl.classList.add("show");',
+      '}',
+      '',
+      'function addNote(c){var d=document.createElement("div");d.className="note";d.textContent=c;msgs.appendChild(d);msgs.scrollTop=msgs.scrollHeight}',
+      '',
+      // When a tool call or thinking interrupts streaming, demote the in-flight
+      // streaming bubble to "narration" inside the activity so only the final
+      // summary stays in the main chat area.
+      'function demoteCurStream(){',
+      '  if(!curS)return;',
+      '  if(sBuf&&sBuf.trim().length>0){',
+      '    var t=ensureTurn();',
+      '    curS.classList.add("narration");',
+      '    t.body.appendChild(curS);',
+      '    t.narrCount++;activityShow(t);updateActSummary(t);',
+      '  }else{',
+      '    if(curS.parentNode)curS.parentNode.removeChild(curS);',
+      '  }',
+      '  curS=null;sBuf="";',
+      '}',
+      '',
+      // Review-changes panel
+      'var reviewEl=null;',
+      'function renderReview(changes){',
+      '  if(!changes||changes.length===0){if(reviewEl){reviewEl.remove();reviewEl=null}return}',
+      '  if(!reviewEl){reviewEl=document.createElement("div");reviewEl.className="review";msgs.appendChild(reviewEl)}',
+      '  var totalA=0,totalR=0;changes.forEach(function(c){totalA+=c.added;totalR+=c.removed});',
+      '  var html=\'<div class="review-hdr"><span>Review changes</span> <span style="font-size:11px;opacity:.7">\'+changes.length+" file"+(changes.length>1?"s":"")+\' \u00b7 <span style="color:var(--vscode-testing-iconPassed)">+\'+totalA+\'</span> <span style="color:var(--vscode-testing-iconFailed)">-\'+totalR+\'</span></span><span class="sp"></span>\';',
+      '  html+=\'<button class="mini reject" data-act="rejectAll">Reject all</button>\';',
+      '  html+=\'<button class="mini accept" data-act="acceptAll">Accept all</button></div>\';',
+      '  changes.forEach(function(c){',
+      '    html+=\'<div class="rfile" data-fp="\'+esc(c.filePath)+\'">\';',
+      '    html+=\'<span class="rkind">\'+esc(c.kind)+\'</span>\';',
+      '    html+=\'<span class="rname" data-act="viewDiff" title="View diff">\'+esc(c.relPath||c.fileName)+\'</span>\';',
+      '    html+=\'<span class="rstats"><span class="plus">+\'+c.added+\'</span> <span class="minus">-\'+c.removed+\'</span></span>\';',
+      '    html+=\'<button class="rbtn" data-act="viewDiff" title="View diff">\u25A6</button>\';',
+      '    html+=\'<button class="rbtn no" data-act="reject" title="Reject">\u2717</button>\';',
+      '    html+=\'<button class="rbtn ok" data-act="accept" title="Accept">\u2713</button>\';',
+      '    html+=\'</div>\';',
+      '  });',
+      '  reviewEl.innerHTML=html;',
+      '  reviewEl.querySelectorAll("[data-act]").forEach(function(el){',
+      '    el.onclick=function(e){',
+      '      e.stopPropagation();',
+      '      var act=el.getAttribute("data-act");',
+      '      var row=el.closest(".rfile");',
+      '      var fp=row?row.getAttribute("data-fp"):null;',
+      '      if(act==="acceptAll")V.postMessage({command:"acceptAllChanges"});',
+      '      else if(act==="rejectAll")V.postMessage({command:"rejectAllChanges"});',
+      '      else if(act==="accept"&&fp)V.postMessage({command:"acceptChange",filePath:fp});',
+      '      else if(act==="reject"&&fp)V.postMessage({command:"rejectChange",filePath:fp});',
+      '      else if(act==="viewDiff"&&fp)V.postMessage({command:"viewDiff",filePath:fp});',
+      '    };',
+      '  });',
+      '  msgs.scrollTop=msgs.scrollHeight;',
+      '}',
       '',
       // Message handler
       'window.onmessage=function(e){',
       '  var m=e.data;if(!m||!m.type)return;',
       '  switch(m.type){',
-      '    case "startResponse":setRun(true);curS=null;sBuf="";break;',
-      '    case "endResponse":if(curS&&sBuf)curS.innerHTML=md(sBuf);setRun(false);curS=null;sBuf="";break;',
-      '    case "clear":msgs.innerHTML=\'<div class="welcome"><div class="wav">D</div><div>Hi! How can I help you today?</div></div>\';statsbar.innerHTML="";statsbar.classList.remove("show");break;',
+      '    case "startResponse":setRun(true);curS=null;sBuf="";liveThink=null;curTurn=startTurn();break;',
+      '    case "endResponse":if(curS&&sBuf)curS.innerHTML=md(sBuf);if(liveThink){liveThink.classList.remove("live");liveThink=null}finalizeTurn(curTurn);setRun(false);curS=null;sBuf="";curTurn=null;renderReview(m.pendingChanges||[]);break;',
+      '    case "pendingChanges":renderReview(m.changes||[]);break;',
+      '    case "plan":renderPlan(m.plan);break;',
+      '    case "clear":msgs.innerHTML=\'<div class="welcome"><div class="wav">D</div><div>Hi! How can I help you today?</div></div>\';statsbar.innerHTML="";statsbar.classList.remove("show");reviewEl=null;curTurn=null;curS=null;sBuf="";liveThink=null;renderPlan({steps:[]});break;',
       '    case "assistantMsg":addMsg("assistant",m.text);break;',
       '    case "error":addMsg("assistant","Error: "+m.text);break;',
       '',
@@ -508,27 +770,37 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       '    }',
       '',
       '    case "restore":{',
-      '      msgs.innerHTML="";',
+      '      msgs.innerHTML="";curTurn=null;curS=null;sBuf="";',
       '      m.events.forEach(function(ev){',
-      '        if(ev.type==="user")addMsg("user",ev.content);',
-      '        else if(ev.type==="assistant")addMsg("assistant",ev.content);',
+      '        if(ev.type==="user"){finalizeTurn(curTurn);curTurn=null;addMsg("user",ev.content)}',
+      '        else if(ev.type==="assistant"){ensureTurn();var d=document.createElement("div");d.className="m assistant";d.innerHTML=md(ev.content);curTurn.el.appendChild(d)}',
       '        else if(ev.type==="thinking")addThink(ev.content);',
       '        else if(ev.type==="tool_call")addTC(ev.tool,JSON.stringify(ev.args,null,2));',
       '        else if(ev.type==="tool_result")addTR(ev.tool,ev.content,ev.success!==false);',
-      '        else if(ev.type==="error")addMsg("assistant","Error: "+ev.content);',
+      '        else if(ev.type==="error"){ensureTurn();var er=document.createElement("div");er.className="m assistant";er.textContent="Error: "+ev.content;curTurn.el.appendChild(er)}',
       '      });',
+      '      finalizeTurn(curTurn);curTurn=null;',
       '      break;',
       '    }',
       '',
       '    case "event":{',
       '      var et=m.eventType;',
-      '      if(et==="streaming"){if(!curS)curS=addMsg("assistant","");sBuf+=m.content;curS.innerHTML=md(sBuf);msgs.scrollTop=msgs.scrollHeight}',
-      '      else if(et==="text"){if(curS){curS.innerHTML=md(sBuf+m.content);curS=null;sBuf=""}else addMsg("assistant",m.content)}',
-      '      else if(et==="thinking"){if(curS){curS.innerHTML=md(sBuf);curS=null;sBuf=""}addThink(m.content)}',
-      '      else if(et==="tool_call"){if(curS){curS.innerHTML=md(sBuf);curS=null;sBuf=""}addTC(m.toolName,m.toolArgs)}',
+      '      if(et==="streaming"){',
+      '        if(liveThink){liveThink.classList.remove("live");liveThink=null}',
+      '        if(!curS){curS=document.createElement("div");curS.className="m assistant";ensureTurn().el.appendChild(curS)}',
+      '        sBuf+=m.content;curS.innerHTML=md(sBuf);msgs.scrollTop=msgs.scrollHeight;',
+      '      }',
+      '      else if(et==="text"){if(curS){curS.innerHTML=md(sBuf+(m.content||""));curS=null;sBuf=""}else{ensureTurn();var d=document.createElement("div");d.className="m assistant";d.innerHTML=md(m.content||"");curTurn.el.appendChild(d)}}',
+      '      else if(et==="thinking"){',
+      '        demoteCurStream();',
+      '        if(liveThink){liveThink.textContent+=m.content}',
+      '        else{var t=ensureTurn();var d=document.createElement("div");d.className="think live";d.textContent=m.content;t.body.appendChild(d);t.thinkCount++;activityShow(t);updateActSummary(t);liveThink=d;msgs.scrollTop=msgs.scrollHeight;}',
+      '      }',
+      '      else if(et==="tool_call"){if(liveThink){liveThink.classList.remove("live");liveThink=null}demoteCurStream();addTC(m.toolName,m.toolArgs)}',
       '      else if(et==="tool_result"){addTR(m.toolName,m.content,!(m.content||"").startsWith("Error:"))}',
       '      else if(et==="error"){addMsg("assistant","Error: "+m.content)}',
-      '      else if(et==="done"){if(curS&&sBuf){curS.innerHTML=md(sBuf);curS=null;sBuf=""}}',
+      '      else if(et==="note"){addNote(m.content)}',
+      '      else if(et==="done"){if(curS&&sBuf){curS.innerHTML=md(sBuf);curS=null;sBuf=""}if(liveThink){liveThink.classList.remove("live");liveThink=null}}',
       '      break;',
       '    }',
       '  }',

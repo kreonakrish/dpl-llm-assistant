@@ -3,10 +3,13 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import { ITool, ToolResult } from './ToolRegistry';
 import { DiffProvider } from './DiffProvider';
+import { PendingChangesManager } from './PendingChangesManager';
 
 export class FileEditTool implements ITool {
   definition = {
     name: 'edit_file',
+    displayName: 'Edit files',
+    category: 'edit' as const,
     description: 'Edit a file by replacing an exact string match with new content. The old_string must appear exactly once in the file.',
     parameters: {
       path: { type: 'string', description: 'Absolute or workspace-relative file path' },
@@ -16,7 +19,11 @@ export class FileEditTool implements ITool {
     required: ['path', 'old_string', 'new_string'],
   };
 
-  constructor(private workspaceRoot: string, private diffProvider?: DiffProvider) {}
+  constructor(
+    private workspaceRoot: string,
+    private diffProvider?: DiffProvider,
+    private pendingChanges?: PendingChangesManager,
+  ) {}
 
   async execute(args: Record<string, any>): Promise<ToolResult> {
     const filePath = this.resolvePath(args.path);
@@ -37,21 +44,29 @@ export class FileEditTool implements ITool {
       return { tool: 'edit_file', success: false, output: '', error: `old_string found ${occurrences} times. Provide more context to make it unique.` };
     }
 
+    // Capture backup before any mutation so we can restore on reject.
+    // If a pending change already exists, preserve its original content.
+    const backupContent = this.pendingChanges?.get(filePath)?.originalContent ?? originalContent;
+
     const newContent = originalContent.replace(oldString, newString);
     fs.writeFileSync(filePath, newContent, 'utf-8');
 
     const oldLines = oldString.split('\n').length;
     const newLines = newString.split('\n').length;
+    const added = newLines;
+    const removed = oldLines;
+
+    if (this.pendingChanges) {
+      this.pendingChanges.register(filePath, backupContent, true, 'edit', 'edit_file', added, removed);
+    }
 
     // Show diff
     try {
       if (this.diffProvider) {
-        await this.diffProvider.showDiff(filePath, originalContent, 'edit_file');
+        await this.diffProvider.showDiff(filePath, backupContent, 'edit_file');
       }
     } catch { /* non-critical */ }
 
-    const added = newLines;
-    const removed = oldLines;
     return { tool: 'edit_file', success: true, output: `Edited ${filePath}: replaced ${oldLines} line(s) with ${newLines} line(s). [STATS:${filePath}:+${added}:-${removed}]` };
   }
 

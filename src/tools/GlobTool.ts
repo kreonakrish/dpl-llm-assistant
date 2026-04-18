@@ -5,6 +5,8 @@ import { ITool, ToolResult } from './ToolRegistry';
 export class GlobTool implements ITool {
   definition = {
     name: 'glob',
+    displayName: 'Find files (glob)',
+    category: 'search' as const,
     description: 'Find files matching a glob pattern in the workspace. Returns file paths sorted by modification time.',
     parameters: {
       pattern: { type: 'string', description: 'Glob pattern (e.g. "**/*.ts", "src/**/*.java", "*.json")' },

@@ -37,6 +37,8 @@ export class MCPToolAdapter implements ITool {
 
     return {
       name: `mcp_${this.serverName}_${tool.name}`,
+      displayName: tool.name,
+      category: 'mcp',
       description: `[MCP: ${this.serverName}] ${tool.description || ''}`,
       parameters,
       required,

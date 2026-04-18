@@ -1,8 +1,12 @@
+export type ToolCategory = 'agent' | 'edit' | 'execute' | 'read' | 'search' | 'web' | 'vscode' | 'todo' | 'mcp' | 'other';
+
 export interface ToolDefinition {
   name: string;
   description: string;
   parameters: Record<string, ToolParameter>;
   required: string[];
+  category?: ToolCategory;
+  displayName?: string;
 }
 
 export interface ToolParameter {
@@ -30,6 +34,7 @@ export interface ITool {
 
 export class ToolRegistry {
   private tools = new Map<string, ITool>();
+  private enabled: Set<string> | null = null;
 
   register(tool: ITool): void {
     this.tools.set(tool.definition.name, tool);
@@ -43,12 +48,31 @@ export class ToolRegistry {
     return this.tools.get(name);
   }
 
-  getAll(): ITool[] {
+  getAllRaw(): ITool[] {
     return Array.from(this.tools.values());
+  }
+
+  getAll(): ITool[] {
+    const all = this.getAllRaw();
+    if (!this.enabled) return all;
+    return all.filter(t => this.enabled!.has(t.definition.name));
   }
 
   getDefinitions(): ToolDefinition[] {
     return this.getAll().map(t => t.definition);
+  }
+
+  getAllDefinitions(): ToolDefinition[] {
+    return this.getAllRaw().map(t => t.definition);
+  }
+
+  setEnabledTools(names: string[] | null): void {
+    this.enabled = names ? new Set(names) : null;
+  }
+
+  isEnabled(name: string): boolean {
+    if (!this.enabled) return true;
+    return this.enabled.has(name);
   }
 
   async execute(call: ToolCall): Promise<ToolResult> {
@@ -59,6 +83,14 @@ export class ToolRegistry {
         success: false,
         output: '',
         error: `Unknown tool: ${call.tool}`,
+      };
+    }
+    if (!this.isEnabled(call.tool)) {
+      return {
+        tool: call.tool,
+        success: false,
+        output: '',
+        error: `Tool "${call.tool}" is disabled. Enable it in "Configure Tools".`,
       };
     }
     try {

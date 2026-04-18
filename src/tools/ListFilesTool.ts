@@ -5,6 +5,8 @@ import { ITool, ToolResult } from './ToolRegistry';
 export class ListFilesTool implements ITool {
   definition = {
     name: 'list_files',
+    displayName: 'List files',
+    category: 'search' as const,
     description: 'List files and directories in a given path. Shows file sizes and types.',
     parameters: {
       path: { type: 'string', description: 'Directory path to list (default: workspace root)' },

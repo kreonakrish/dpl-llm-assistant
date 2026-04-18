@@ -4,14 +4,18 @@ import { ToolRegistry, ToolResult } from '../tools/ToolRegistry';
 import { MemoryStore } from '../memory/MemoryStore';
 import { ContextManager } from '../context/ContextManager';
 import { ToolParser } from './ToolParser';
+import { StreamingParser } from './StreamingParser';
 import { buildSystemPrompt } from './SystemPrompt';
 import { AgentMode, ChatMessage } from '../types';
 import { AgentDefinition } from '../agents/AgentDefinition';
+import { SessionState } from './SessionState';
+import { Compactor } from './Compactor';
+import { PlanStore, formatPlanForPrompt } from './PlanStore';
 
 export { AgentMode };
 
 export interface AgentEvent {
-  type: 'thinking' | 'text' | 'tool_call' | 'tool_result' | 'error' | 'done' | 'streaming';
+  type: 'thinking' | 'text' | 'tool_call' | 'tool_result' | 'error' | 'done' | 'streaming' | 'note';
   content: string;
   toolName?: string;
   toolArgs?: Record<string, any>;
@@ -20,8 +24,12 @@ export interface AgentEvent {
 
 export type AgentEventCallback = (event: AgentEvent) => void;
 
+/**
+ * Stateless orchestration loop. All per-session state lives on the passed-in
+ * SessionState — AgentLoop itself holds no conversation memory. This makes
+ * session switching / rehydration straightforward.
+ */
 export class AgentLoop {
-  private conversationHistory: ChatMessage[] = [];
   private abortController?: AbortController;
 
   constructor(
@@ -29,11 +37,14 @@ export class AgentLoop {
     private toolRegistry: ToolRegistry,
     private memoryStore: MemoryStore,
     private contextManager: ContextManager,
+    private compactor: Compactor,
+    private planStore: PlanStore,
   ) {}
 
   async run(
     userMessage: string,
     mode: AgentMode,
+    state: SessionState,
     onEvent: AgentEventCallback,
     agentDef?: AgentDefinition,
   ): Promise<void> {
@@ -44,6 +55,9 @@ export class AgentLoop {
     const provider = this.providerRegistry.getActive();
     const selectedModel = this.providerRegistry.selectedModel;
 
+    // Make this session the active one for plan tools.
+    this.planStore.setActiveSession(state);
+
     // Build system prompt (with optional agent override)
     const systemPrompt = buildSystemPrompt(
       this.toolRegistry,
@@ -52,17 +66,26 @@ export class AgentLoop {
     );
     const memoryBlock = this.memoryStore.buildMemoryBlock();
     const contextBlock = this.contextManager.buildContextBlock();
+    const planBlock = formatPlanForPrompt(state.plan);
 
-    // Initialize conversation if empty
-    if (this.conversationHistory.length === 0) {
-      this.conversationHistory.push({
+    // Initialize conversation on first user message of a fresh session.
+    if (state.conversationHistory.length === 0) {
+      state.conversationHistory.push({
         role: 'system',
         content: [systemPrompt, memoryBlock, contextBlock].filter(Boolean).join('\n\n'),
       });
+    } else {
+      // For subsequent turns, refresh the system message so memory/context/plan
+      // updates are visible without forcing a new session.
+      state.conversationHistory[0] = {
+        role: 'system',
+        content: [systemPrompt, memoryBlock, contextBlock, planBlock].filter(Boolean).join('\n\n'),
+      };
     }
 
     // Add user message
-    this.conversationHistory.push({ role: 'user', content: userMessage });
+    state.conversationHistory.push({ role: 'user', content: userMessage });
+    state.turnCount++;
 
     this.abortController = new AbortController();
 
@@ -71,54 +94,74 @@ export class AgentLoop {
     while (iteration < maxIterations) {
       iteration++;
 
+      // Auto-compact if we're approaching the context budget.
+      try {
+        const res = await this.compactor.maybeCompact(state, note => onEvent({ type: 'note', content: note }));
+        if (res.didCompact) {
+          onEvent({
+            type: 'note',
+            content: `Context compacted: ${res.beforeTokens} → ${res.afterTokens} tokens (dropped ${res.droppedMessages} msg).`,
+          });
+        }
+      } catch { /* don't block the turn on compaction failure */ }
+
       try {
         let fullResponse: string;
 
         const request = {
-          messages: this.conversationHistory,
+          messages: state.conversationHistory,
           model: selectedModel || undefined,
           signal: this.abortController.signal,
         };
 
         if (streaming) {
           fullResponse = '';
-          await provider.chatStream(
-            request,
-            (chunk, done) => {
-              if (!done) {
-                fullResponse += chunk;
-                onEvent({ type: 'streaming', content: chunk });
+          const parser = new StreamingParser();
+          await provider.chatStream(request, (chunk, done) => {
+            if (!done) {
+              fullResponse += chunk;
+              const events = parser.feed(chunk);
+              for (const ev of events) {
+                if (ev.type === 'text') onEvent({ type: 'streaming', content: ev.content });
+                else if (ev.type === 'thinking_chunk') onEvent({ type: 'thinking', content: ev.content });
+                // thinking_end is internal bookkeeping; no UI event needed.
               }
-            },
-          );
+            }
+          });
+          // Flush any buffered fragment at the end of the stream.
+          for (const ev of parser.flush()) {
+            if (ev.type === 'text') onEvent({ type: 'streaming', content: ev.content });
+            else if (ev.type === 'thinking_chunk') onEvent({ type: 'thinking', content: ev.content });
+          }
         } else {
           const response = await provider.chat(request);
           fullResponse = response.content;
         }
 
-        // Parse thinking blocks
-        const { thinking, rest } = ToolParser.extractThinking(fullResponse);
-        if (thinking) {
-          onEvent({ type: 'thinking', content: thinking });
+        // Extract all thinking blocks (multi-block support).
+        const { blocks: thinkBlocks, rest } = ToolParser.extractThinkingAll(fullResponse);
+        if (!streaming) {
+          // Non-streaming path: emit thinking events now (streaming path already did).
+          for (const b of thinkBlocks) onEvent({ type: 'thinking', content: b });
         }
 
         // Parse tool calls from the response
         const { toolCalls, textContent } = ToolParser.parse(rest);
 
-        // Emit any text content
+        // Emit any text content (non-streaming)
         if (textContent && !streaming) {
           onEvent({ type: 'text', content: textContent });
         }
 
-        // If no tool calls, we're done
+        // If no tool calls, we're done.
         if (toolCalls.length === 0) {
-          this.conversationHistory.push({ role: 'assistant', content: fullResponse });
+          state.conversationHistory.push({ role: 'assistant', content: fullResponse });
           onEvent({ type: 'done', content: textContent || fullResponse });
           return;
         }
 
         // Add assistant response (with tool calls) to history
-        this.conversationHistory.push({ role: 'assistant', content: fullResponse });
+        state.conversationHistory.push({ role: 'assistant', content: fullResponse });
 
         // Filter tools by agent whitelist if applicable
         const allowedTools = agentDef?.tools;
@@ -126,7 +169,6 @@ export class AgentLoop {
         // Execute tool calls
         const toolResultParts: string[] = [];
 
-        // Notify UI about each tool call
         for (const call of toolCalls) {
           if (allowedTools && !allowedTools.includes(call.tool)) {
             onEvent({
@@ -148,14 +190,12 @@ export class AgentLoop {
           });
         }
 
-        // Execute tools (parallel reads, sequential writes)
         const validCalls = allowedTools
           ? toolCalls.filter(c => allowedTools.includes(c.tool))
           : toolCalls;
 
         const results = await this.toolRegistry.executeParallel(validCalls);
 
-        // Process results
         for (let i = 0; i < results.length; i++) {
           const result = results[i];
           onEvent({
@@ -170,8 +210,7 @@ export class AgentLoop {
           );
         }
 
-        // Add tool results as a user message
-        this.conversationHistory.push({
+        state.conversationHistory.push({
           role: 'user',
           content: `Tool execution results:\n\n${toolResultParts.join('\n\n')}`,
         });
@@ -195,35 +234,14 @@ export class AgentLoop {
   abort(): void {
     this.abortController?.abort();
   }
+}
 
-  clearHistory(): void {
-    this.conversationHistory = [];
-  }
+// Re-exports for back-compat with any external caller; these helpers now live on SessionState.
+export function getHistory(state: SessionState): ChatMessage[] {
+  return [...state.conversationHistory];
+}
 
-  getHistory(): ChatMessage[] {
-    return [...this.conversationHistory];
-  }
-
-  setHistory(history: ChatMessage[]): void {
-    this.conversationHistory = [...history];
-  }
-
-  compactHistory(keepRecent: number = 10): void {
-    if (this.conversationHistory.length <= keepRecent + 1) { return; }
-
-    const system = this.conversationHistory[0];
-    const recent = this.conversationHistory.slice(-keepRecent);
-
-    const dropped = this.conversationHistory.slice(1, -keepRecent);
-    const summary = dropped.map(m => {
-      const prefix = m.role === 'user' ? 'User' : 'Assistant';
-      return `${prefix}: ${m.content.slice(0, 200)}...`;
-    }).join('\n');
-
-    this.conversationHistory = [
-      system,
-      { role: 'user', content: `[Previous conversation summary]\n${summary}` },
-      ...recent,
-    ];
-  }
+export function clearHistory(state: SessionState): void {
+  state.conversationHistory = [];
+  state.turnCount = 0;
 }

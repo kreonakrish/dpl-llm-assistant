@@ -3,10 +3,13 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import { ITool, ToolResult } from './ToolRegistry';
 import { DiffProvider } from './DiffProvider';
+import { PendingChangesManager } from './PendingChangesManager';
 
 export class FileWriteTool implements ITool {
   definition = {
     name: 'write_file',
+    displayName: 'Write / create files',
+    category: 'edit' as const,
     description: 'Create a new file or completely overwrite an existing file with new content.',
     parameters: {
       path: { type: 'string', description: 'Absolute or workspace-relative file path' },
@@ -15,7 +18,11 @@ export class FileWriteTool implements ITool {
     required: ['path', 'content'],
   };
 
-  constructor(private workspaceRoot: string, private diffProvider?: DiffProvider) {}
+  constructor(
+    private workspaceRoot: string,
+    private diffProvider?: DiffProvider,
+    private pendingChanges?: PendingChangesManager,
+  ) {}
 
   async execute(args: Record<string, any>): Promise<ToolResult> {
     const filePath = this.resolvePath(args.path);
@@ -29,6 +36,12 @@ export class FileWriteTool implements ITool {
     const existed = fs.existsSync(filePath);
     const originalContent = existed ? fs.readFileSync(filePath, 'utf-8') : '';
 
+    // If a prior pending change already exists for this file, preserve
+    // its original content / existence (so reject returns fully to square one).
+    const prior = this.pendingChanges?.get(filePath);
+    const backupContent = prior ? prior.originalContent : originalContent;
+    const backupExisted = prior ? prior.originalExisted : existed;
+
     fs.writeFileSync(filePath, content, 'utf-8');
 
     const newLines = content.split('\n').length;
@@ -37,11 +50,23 @@ export class FileWriteTool implements ITool {
     const removed = existed ? oldLines : 0;
     const action = existed ? 'Overwrote' : 'Created';
 
+    if (this.pendingChanges) {
+      this.pendingChanges.register(
+        filePath,
+        backupContent,
+        backupExisted,
+        backupExisted ? 'overwrite' : 'create',
+        'write_file',
+        added,
+        removed,
+      );
+    }
+
     // Show in editor
     try {
       if (this.diffProvider) {
-        if (existed && originalContent !== content) {
-          await this.diffProvider.showDiff(filePath, originalContent, 'write_file');
+        if (backupExisted && backupContent !== content) {
+          await this.diffProvider.showDiff(filePath, backupContent, 'write_file');
         } else {
           await this.diffProvider.showNewFile(filePath);
         }

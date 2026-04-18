@@ -96,15 +96,27 @@ export class ToolParser {
   }
 
   /**
-   * Extract thinking/reasoning blocks if the model uses them.
+   * Extract every <thinking>...</thinking> block from the text.
+   * Returns each block separately plus the text with all blocks stripped.
+   */
+  static extractThinkingAll(text: string): { blocks: string[]; rest: string } {
+    const regex = /<thinking>([\s\S]*?)<\/thinking>/g;
+    const blocks: string[] = [];
+    let rest = text;
+    let match: RegExpExecArray | null;
+    while ((match = regex.exec(text)) !== null) {
+      const body = match[1].trim();
+      if (body) blocks.push(body);
+    }
+    rest = rest.replace(regex, '').trim();
+    return { blocks, rest };
+  }
+
+  /**
+   * Extract the first thinking block (back-compat). Prefer extractThinkingAll.
    */
   static extractThinking(text: string): { thinking: string; rest: string } {
-    const thinkMatch = text.match(/<thinking>([\s\S]*?)<\/thinking>/);
-    if (thinkMatch) {
-      const thinking = thinkMatch[1].trim();
-      const rest = text.replace(thinkMatch[0], '').trim();
-      return { thinking, rest };
-    }
-    return { thinking: '', rest: text };
+    const { blocks, rest } = ToolParser.extractThinkingAll(text);
+    return { thinking: blocks.join('\n\n'), rest };
   }
 }

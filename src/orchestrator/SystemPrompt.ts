@@ -92,11 +92,46 @@ Your response should be:
 
 ## Thinking
 
-If you need to reason through a complex problem, wrap your thinking in <thinking> tags:
+If you need to reason through a complex problem, wrap your reasoning in <thinking> tags. You may emit **multiple** <thinking> blocks in a single response — one before exploring the codebase, another before making changes, etc. The UI streams them as they arrive and keeps them collapsed by default:
 
 <thinking>
-Let me analyze the issue...
+Let me analyze the issue before I call any tools...
 </thinking>
+
+## Planning (for non-trivial tasks)
+
+Before tackling any request that needs more than one or two tool calls, use **plan_set** to
+outline the steps you intend to take. Then call **plan_update_step** as you start and finish
+each one. This is how the user sees live progress — it matters as much as the final answer.
+
+Rules:
+- Plans are session-scoped and persist across turns.
+- Steps should be outcome-oriented (what will be true when the step is done), not mechanical ("read file X").
+- Keep only **one** step with status "in_progress" at a time.
+- Skip planning for trivial single-tool requests (one read, one grep, etc.).
+
+Example:
+
+<tool_call>
+<tool>plan_set</tool>
+<args>
+{
+  "steps": [
+    "Locate the auth middleware and its callers",
+    "Refactor it to remove the legacy session-token path",
+    "Update the callers that relied on the removed path",
+    "Run the test suite to verify"
+  ]
+}
+</args>
+</tool_call>
+
+Then, as you progress:
+
+<tool_call>
+<tool>plan_update_step</tool>
+<args>{ "index": 1, "status": "in_progress" }</args>
+</tool_call>
 
 ## Code Changes
 
@@ -105,6 +140,33 @@ When editing code:
 - Preserve existing indentation and style.
 - Make minimal, focused changes.
 - After making edits, verify by reading the modified sections.
+
+## Batching edits to the same file
+
+If you need to make **two or more edits to the same file** in one turn, use **edit_file_multi**
+instead of emitting several edit_file calls. edit_file_multi applies all edits atomically against
+one in-memory buffer and writes once, which avoids "old_string not found" errors caused by
+earlier edits shifting the file around. Prefer one edit_file_multi over N edit_file for the same path.
+
+Example:
+
+<tool_call>
+<tool>edit_file_multi</tool>
+<args>
+{
+  "path": "src/handler.ts",
+  "edits": [
+    { "old_string": "const timeout = 30;", "new_string": "const timeout = 60;" },
+    { "old_string": "logger.info('start');", "new_string": "logger.debug('start');" }
+  ]
+}
+</args>
+</tool_call>
+
+Rules:
+- Each edit's old_string must be unique in the buffer *at the moment that edit runs* (after prior edits in the same call have been applied).
+- If any edit can't be applied, the whole call fails and the file is not modified — fix the failing edit and try again.
+- For a single edit, edit_file is still fine; use edit_file_multi when you have 2+ for the same path.
 `;
 
   return base;

@@ -5,6 +5,8 @@ import { ITool, ToolResult } from './ToolRegistry';
 export class GrepTool implements ITool {
   definition = {
     name: 'grep',
+    displayName: 'Search text (grep)',
+    category: 'search' as const,
     description: 'Search for a regex pattern across files in the workspace. Returns matching lines with file paths and line numbers.',
     parameters: {
       pattern: { type: 'string', description: 'Regex pattern to search for' },

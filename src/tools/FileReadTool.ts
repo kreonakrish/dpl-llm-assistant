@@ -1,10 +1,13 @@
 import * as fs from 'fs';
+import { promises as fsp } from 'fs';
 import * as path from 'path';
 import { ITool, ToolResult } from './ToolRegistry';
 
 export class FileReadTool implements ITool {
   definition = {
     name: 'read_file',
+    displayName: 'Read files',
+    category: 'read' as const,
     description: 'Read the contents of a file. Returns the file content with line numbers. Use offset and limit for large files.',
     parameters: {
       path: { type: 'string', description: 'Absolute or workspace-relative file path' },
@@ -21,21 +24,22 @@ export class FileReadTool implements ITool {
     const offset = args.offset || 0;
     const limit = args.limit || 500;
 
-    if (!fs.existsSync(filePath)) {
+    let stat: fs.Stats;
+    try {
+      stat = await fsp.stat(filePath);
+    } catch {
       return { tool: 'read_file', success: false, output: '', error: `File not found: ${filePath}` };
     }
 
-    const stat = fs.statSync(filePath);
     if (stat.isDirectory()) {
       return { tool: 'read_file', success: false, output: '', error: `Path is a directory: ${filePath}` };
     }
 
-    // Skip binary files
     if (stat.size > 5 * 1024 * 1024) {
       return { tool: 'read_file', success: false, output: '', error: `File too large (${(stat.size / 1024 / 1024).toFixed(1)}MB). Use offset/limit.` };
     }
 
-    const content = fs.readFileSync(filePath, 'utf-8');
+    const content = await fsp.readFile(filePath, 'utf-8');
     const lines = content.split('\n');
     const totalLines = lines.length;
     const sliced = lines.slice(offset, offset + limit);
