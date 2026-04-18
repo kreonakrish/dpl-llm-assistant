@@ -1,9 +1,14 @@
 {
   "name": "dpl-llm-assistant",
   "displayName": "DPL LLM Assistant",
-  "description": "AI-powered coding assistant with agentic capabilities — connects to your own LLM deployment",
-  "version": "0.1.0",
+  "description": "AI-powered coding assistant with agentic capabilities — connects to your own LLM deployment or GitHub Copilot",
+  "version": "0.2.0",
   "publisher": "dpl",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kreonakrish/dpl-llm-assistant"
+  },
   "engines": {
     "vscode": "^1.85.0"
   },
@@ -38,11 +43,27 @@
       },
       {
         "command": "dpl-assistant.setToken",
-        "title": "DPL: Set API Token"
+        "title": "DPL: Set LLM Suite API Token"
       },
       {
         "command": "dpl-assistant.configure",
-        "title": "DPL: Configure API Endpoint"
+        "title": "DPL: Configure LLM Suite Endpoint"
+      },
+      {
+        "command": "dpl-assistant.githubAuth",
+        "title": "DPL: Sign in to GitHub Copilot"
+      },
+      {
+        "command": "dpl-assistant.githubLogout",
+        "title": "DPL: Sign out from GitHub Copilot"
+      },
+      {
+        "command": "dpl-assistant.switchProvider",
+        "title": "DPL: Switch LLM Provider"
+      },
+      {
+        "command": "dpl-assistant.newChat",
+        "title": "DPL: New Chat Session"
       },
       {
         "command": "dpl-assistant.addFileContext",
@@ -51,6 +72,10 @@
       {
         "command": "dpl-assistant.addSelectionContext",
         "title": "DPL: Add Selection to Context"
+      },
+      {
+        "command": "dpl-assistant.configureMCP",
+        "title": "DPL: Configure MCP Servers"
       }
     ],
     "menus": {
@@ -69,21 +94,30 @@
     "configuration": {
       "title": "DPL LLM Assistant",
       "properties": {
+        "dpl-assistant.provider": {
+          "type": "string",
+          "default": "llmsuite",
+          "enum": ["llmsuite", "github-copilot"],
+          "enumDescriptions": [
+            "Custom LLM Suite with IDA OAuth2 authentication",
+            "GitHub Copilot (requires GitHub account with Copilot subscription)"
+          ],
+          "description": "Active LLM provider"
+        },
         "dpl-assistant.apiBaseUrl": {
           "type": "string",
           "default": "",
-          "description": "Base URL of the LLM API endpoint"
+          "description": "Base URL of the LLM Suite API endpoint"
         },
         "dpl-assistant.deploymentId": {
           "type": "string",
           "default": "",
-          "description": "Deployment ID for the LLM model"
+          "description": "Deployment ID for the LLM Suite model"
         },
         "dpl-assistant.modelName": {
           "type": "string",
-          "default": "gpt-4",
-          "enum": ["gpt-4", "gpt-4o", "gpt-4-turbo", "sonnet-4", "sonnet-3.5"],
-          "description": "Model to use for completions"
+          "default": "gpt-4o",
+          "description": "Default model name (dynamic per provider)"
         },
         "dpl-assistant.maxIterations": {
           "type": "number",
@@ -94,6 +128,68 @@
           "type": "boolean",
           "default": true,
           "description": "Use streaming API endpoint"
+        },
+        "dpl-assistant.github.clientId": {
+          "type": "string",
+          "default": "",
+          "description": "GitHub OAuth App Client ID (leave empty for default)"
+        },
+        "dpl-assistant.executionMode": {
+          "type": "string",
+          "default": "local",
+          "enum": ["local", "background"],
+          "enumDescriptions": [
+            "Run within the IDE process",
+            "Run in a background process"
+          ],
+          "description": "Default execution mode"
+        },
+        "dpl-assistant.historyEnabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Persist chat history to local files"
+        },
+        "dpl-assistant.mcpServers": {
+          "type": "object",
+          "default": {},
+          "description": "MCP server configurations. Keys are server names, values are config objects with transport, command, args, env, or url.",
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "transport": {
+                "type": "string",
+                "enum": ["stdio", "sse"],
+                "description": "Transport type"
+              },
+              "command": {
+                "type": "string",
+                "description": "Command to run (stdio transport)"
+              },
+              "args": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "Command arguments (stdio transport)"
+              },
+              "url": {
+                "type": "string",
+                "description": "SSE endpoint URL (sse transport)"
+              },
+              "env": {
+                "type": "object",
+                "description": "Environment variables"
+              }
+            }
+          }
+        },
+        "dpl-assistant.contextProviders.confluence.baseUrl": {
+          "type": "string",
+          "default": "",
+          "description": "Confluence instance base URL"
+        },
+        "dpl-assistant.contextProviders.bitbucket.baseUrl": {
+          "type": "string",
+          "default": "",
+          "description": "Bitbucket server base URL"
         }
       }
     }

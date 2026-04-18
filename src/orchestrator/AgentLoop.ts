@@ -1,12 +1,14 @@
 import * as vscode from 'vscode';
-import { LLMClient, ChatMessage } from '../llm/LLMClient';
+import { ProviderRegistry } from '../providers/ProviderRegistry';
 import { ToolRegistry, ToolResult } from '../tools/ToolRegistry';
 import { MemoryStore } from '../memory/MemoryStore';
 import { ContextManager } from '../context/ContextManager';
 import { ToolParser } from './ToolParser';
 import { buildSystemPrompt } from './SystemPrompt';
+import { AgentMode, ChatMessage } from '../types';
+import { AgentDefinition } from '../agents/AgentDefinition';
 
-export type AgentMode = 'ask' | 'agent' | 'plan';
+export { AgentMode };
 
 export interface AgentEvent {
   type: 'thinking' | 'text' | 'tool_call' | 'tool_result' | 'error' | 'done' | 'streaming';
@@ -20,11 +22,10 @@ export type AgentEventCallback = (event: AgentEvent) => void;
 
 export class AgentLoop {
   private conversationHistory: ChatMessage[] = [];
-  private conversationId?: string;
   private abortController?: AbortController;
 
   constructor(
-    private llmClient: LLMClient,
+    private providerRegistry: ProviderRegistry,
     private toolRegistry: ToolRegistry,
     private memoryStore: MemoryStore,
     private contextManager: ContextManager,
@@ -34,12 +35,21 @@ export class AgentLoop {
     userMessage: string,
     mode: AgentMode,
     onEvent: AgentEventCallback,
+    agentDef?: AgentDefinition,
   ): Promise<void> {
-    const maxIterations = vscode.workspace.getConfiguration('dpl-assistant').get<number>('maxIterations', 15);
-    const streaming = vscode.workspace.getConfiguration('dpl-assistant').get<boolean>('streamingEnabled', true);
+    const config = vscode.workspace.getConfiguration('dpl-assistant');
+    const maxIterations = agentDef?.maxIterations || config.get<number>('maxIterations', 15);
+    const streaming = config.get<boolean>('streamingEnabled', true);
 
-    // Build system prompt with tools
-    const systemPrompt = buildSystemPrompt(this.toolRegistry, mode);
+    const provider = this.providerRegistry.getActive();
+    const selectedModel = this.providerRegistry.selectedModel;
+
+    // Build system prompt (with optional agent override)
+    const systemPrompt = buildSystemPrompt(
+      this.toolRegistry,
+      mode,
+      agentDef?.systemPrompt || undefined,
+    );
     const memoryBlock = this.memoryStore.buildMemoryBlock();
     const contextBlock = this.contextManager.buildContextBlock();
 
@@ -64,25 +74,26 @@ export class AgentLoop {
       try {
         let fullResponse: string;
 
+        const request = {
+          messages: this.conversationHistory,
+          model: selectedModel || undefined,
+          signal: this.abortController.signal,
+        };
+
         if (streaming) {
           fullResponse = '';
-          await this.llmClient.chatStream(
-            { messages: this.conversationHistory, conversationId: this.conversationId },
+          await provider.chatStream(
+            request,
             (chunk, done) => {
               if (!done) {
                 fullResponse += chunk;
                 onEvent({ type: 'streaming', content: chunk });
               }
             },
-            this.abortController,
           );
         } else {
-          const response = await this.llmClient.chat({
-            messages: this.conversationHistory,
-            conversationId: this.conversationId,
-          });
+          const response = await provider.chat(request);
           fullResponse = response.content;
-          this.conversationId = response.conversationId;
         }
 
         // Parse thinking blocks
@@ -101,7 +112,6 @@ export class AgentLoop {
 
         // If no tool calls, we're done
         if (toolCalls.length === 0) {
-          // Add assistant response to history
           this.conversationHistory.push({ role: 'assistant', content: fullResponse });
           onEvent({ type: 'done', content: textContent || fullResponse });
           return;
@@ -110,11 +120,26 @@ export class AgentLoop {
         // Add assistant response (with tool calls) to history
         this.conversationHistory.push({ role: 'assistant', content: fullResponse });
 
+        // Filter tools by agent whitelist if applicable
+        const allowedTools = agentDef?.tools;
+
         // Execute tool calls
         const toolResultParts: string[] = [];
 
         // Notify UI about each tool call
         for (const call of toolCalls) {
+          if (allowedTools && !allowedTools.includes(call.tool)) {
+            onEvent({
+              type: 'tool_result',
+              content: `Error: Tool "${call.tool}" is not available in this agent.`,
+              toolName: call.tool,
+            });
+            toolResultParts.push(
+              `<tool_result>\n<tool>${call.tool}</tool>\n<status>error</status>\n<output>Tool not available in this agent configuration.</output>\n</tool_result>`,
+            );
+            continue;
+          }
+
           onEvent({
             type: 'tool_call',
             content: `Calling ${call.tool}...`,
@@ -124,7 +149,11 @@ export class AgentLoop {
         }
 
         // Execute tools (parallel reads, sequential writes)
-        const results = await this.toolRegistry.executeParallel(toolCalls);
+        const validCalls = allowedTools
+          ? toolCalls.filter(c => allowedTools.includes(c.tool))
+          : toolCalls;
+
+        const results = await this.toolRegistry.executeParallel(validCalls);
 
         // Process results
         for (let i = 0; i < results.length; i++) {
@@ -132,16 +161,16 @@ export class AgentLoop {
           onEvent({
             type: 'tool_result',
             content: result.success ? result.output : `Error: ${result.error}`,
-            toolName: toolCalls[i].tool,
+            toolName: validCalls[i].tool,
             toolResult: result,
           });
 
           toolResultParts.push(
-            `<tool_result>\n<tool>${toolCalls[i].tool}</tool>\n<status>${result.success ? 'success' : 'error'}</status>\n<output>\n${result.success ? result.output : result.error}\n</output>\n</tool_result>`
+            `<tool_result>\n<tool>${validCalls[i].tool}</tool>\n<status>${result.success ? 'success' : 'error'}</status>\n<output>\n${result.success ? result.output : result.error}\n</output>\n</tool_result>`,
           );
         }
 
-        // Add tool results as a user message (since API only supports chat)
+        // Add tool results as a user message
         this.conversationHistory.push({
           role: 'user',
           content: `Tool execution results:\n\n${toolResultParts.join('\n\n')}`,
@@ -169,24 +198,22 @@ export class AgentLoop {
 
   clearHistory(): void {
     this.conversationHistory = [];
-    this.conversationId = undefined;
   }
 
   getHistory(): ChatMessage[] {
     return [...this.conversationHistory];
   }
 
-  /**
-   * Compact conversation history to stay within context limits.
-   * Keeps system prompt and recent messages, summarizes old ones.
-   */
+  setHistory(history: ChatMessage[]): void {
+    this.conversationHistory = [...history];
+  }
+
   compactHistory(keepRecent: number = 10): void {
     if (this.conversationHistory.length <= keepRecent + 1) { return; }
 
     const system = this.conversationHistory[0];
     const recent = this.conversationHistory.slice(-keepRecent);
 
-    // Summarize dropped messages
     const dropped = this.conversationHistory.slice(1, -keepRecent);
     const summary = dropped.map(m => {
       const prefix = m.role === 'user' ? 'User' : 'Assistant';
