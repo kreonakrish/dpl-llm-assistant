@@ -167,7 +167,8 @@ Rules:
 - Each edit's old_string must be unique in the buffer *at the moment that edit runs* (after prior edits in the same call have been applied).
 - If any edit can't be applied, the whole call fails and the file is not modified — fix the failing edit and try again.
 - For a single edit, edit_file is still fine; use edit_file_multi when you have 2+ for the same path.
-`;
+
+${getAgentEnforcementBlock(mode)}`;
 
   return base;
 }
@@ -231,4 +232,52 @@ Do NOT use edit_file or write_file in this mode.`;
 
 Start by using tools to gather information. Do NOT guess at code — always read it first.`;
   }
+}
+
+/**
+ * Final enforcement block — placed at the END of the system prompt so it
+ * benefits from LLM recency bias. Specifically calibrated for agent/debug
+ * modes where models (especially GPT-4o over XML prompting) tend to narrate
+ * intent without actually emitting tool_call blocks.
+ */
+function getAgentEnforcementBlock(mode: AgentMode): string {
+  if (mode === 'ask' || mode === 'plan') {
+    return `## Final Reminder
+
+You are in ${mode.toUpperCase()} mode. Use read-only tools (read_file, grep, glob, list_files) to answer. Do not modify files.`;
+  }
+
+  return `## CRITICAL — FINAL ENFORCEMENT
+
+You are in ${mode.toUpperCase()} mode. The following rules are NON-NEGOTIABLE:
+
+1. **If the user asks you to do something, you MUST emit tool_call blocks to actually do it.**
+2. **Prose is not action.** Saying "I'll create the file" / "Let me start" / "I'll now begin" / "I'll proceed" WITHOUT an immediately-following <tool_call> block is a FAILED turn.
+3. **Never promise future action.** Either emit the tool_call NOW, or say you're done.
+4. **Do not restate the plan in prose** after stating it once. The user has seen the plan. Act on it.
+
+### WRONG (never do this):
+
+User: "Create a hello.py file."
+Assistant: "I'll create the file for you. Let me start by writing the script."
+[response ends with no tool_call — this is a FAILED turn]
+
+### RIGHT (always do this):
+
+User: "Create a hello.py file."
+Assistant: "Creating it now.
+
+<tool_call>
+<tool>write_file</tool>
+<args>{ "path": "hello.py", "content": "print('Hello, World!')" }</args>
+</tool_call>"
+
+### Self-check before ending your response
+
+Before you finish any response in AGENT / DEBUG mode, ask yourself:
+- Did the user ask me to DO something?
+- If yes, did I emit at least one <tool_call> block?
+- If the answer is "yes, but no tool_call", GO BACK AND EMIT THE TOOL_CALL NOW.
+
+Remember: the only ways to end a turn correctly are (a) you emitted tool_calls whose results you want to see, or (b) the task is actually complete and you're reporting results. "Promising" is not "doing".`;
 }

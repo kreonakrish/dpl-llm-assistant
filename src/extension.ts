@@ -293,6 +293,15 @@ export function activate(context: vscode.ExtensionContext) {
       ToolConfigPanel.show(context, toolRegistry);
     }),
 
+    vscode.commands.registerCommand('dpl-assistant.refreshModels', async () => {
+      for (const p of providerRegistry.getAll()) {
+        p.refreshModels?.();
+      }
+      await updateStatusBar();
+      chatViewProvider?.refreshState();
+      vscode.window.showInformationMessage('DPL: Model list refreshed.');
+    }),
+
     vscode.commands.registerCommand('dpl-assistant.configureMCP', async () => {
       const action = await vscode.window.showQuickPick(
         ['Open MCP Settings', 'Reconnect All Servers'],

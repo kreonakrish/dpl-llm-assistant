@@ -4,9 +4,13 @@ import { LLMSuiteAuth } from './LLMSuiteAuth';
 import { parseSSEStream } from '../sseParser';
 import { ModelInfo, ChatRequest, ChatResponse, StreamCallback } from '../../types';
 
+const MODELS_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
+
 export class LLMSuiteProvider implements ILLMProvider {
   readonly id = 'llmsuite';
   readonly displayName = 'LLM Suite';
+
+  private modelsCache?: { models: ModelInfo[]; ts: number; baseUrl: string };
 
   constructor(private auth: LLMSuiteAuth) {}
 
@@ -24,13 +28,65 @@ export class LLMSuiteProvider implements ILLMProvider {
 
   async authenticate(): Promise<void> {
     await this.auth.promptForToken();
+    this.modelsCache = undefined;
   }
 
   async logout(): Promise<void> {
     await this.auth.clearToken();
+    this.modelsCache = undefined;
+  }
+
+  refreshModels(): void {
+    this.modelsCache = undefined;
   }
 
   async getModels(): Promise<ModelInfo[]> {
+    const { baseUrl } = this.getConfig();
+
+    const cached = this.modelsCache;
+    if (cached && cached.baseUrl === baseUrl && Date.now() - cached.ts < MODELS_CACHE_TTL_MS) {
+      return cached.models;
+    }
+
+    try {
+      const models = await this.fetchLiveModels(baseUrl);
+      this.modelsCache = { models, ts: Date.now(), baseUrl };
+      return models;
+    } catch {
+      return this.staticFallbackModels();
+    }
+  }
+
+  private async fetchLiveModels(baseUrl: string): Promise<ModelInfo[]> {
+    if (!baseUrl) throw new Error('No baseUrl configured');
+    const token = await this.auth.getToken();
+    if (!token) throw new Error('No token');
+
+    const url = `${baseUrl.replace(/\/$/, '')}/models`;
+    const response = await fetch(url, {
+      method: 'GET',
+      headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
+    });
+    if (!response.ok) throw new Error(`${url} returned ${response.status}`);
+
+    const body = await response.json() as any;
+    const entries: any[] = Array.isArray(body?.data) ? body.data : Array.isArray(body) ? body : [];
+    const models: ModelInfo[] = [];
+    for (const e of entries) {
+      if (!e || typeof e.id !== 'string') continue;
+      models.push({
+        id: e.id,
+        name: e.name || e.display_name || e.id,
+        provider: this.id,
+        contextWindow: typeof e.context_window === 'number' ? e.context_window : undefined,
+      });
+    }
+    if (models.length === 0) throw new Error('No models returned');
+    models.sort((a, b) => a.name.localeCompare(b.name));
+    return models;
+  }
+
+  private staticFallbackModels(): ModelInfo[] {
     return [
       { id: 'gpt-4', name: 'GPT-4', provider: this.id },
       { id: 'gpt-4o', name: 'GPT-4o', provider: this.id },

@@ -90,6 +90,7 @@ export class AgentLoop {
     this.abortController = new AbortController();
 
     let iteration = 0;
+    let nudgedThisTurn = false;
 
     while (iteration < maxIterations) {
       iteration++;
@@ -153,8 +154,27 @@ export class AgentLoop {
           onEvent({ type: 'text', content: textContent });
         }
 
-        // If no tool calls, we're done.
+        // If no tool calls, decide whether we're truly done or the model
+        // just narrated a promise without emitting a tool_call (common GPT-4o
+        // failure with XML prompting). Nudge once per turn.
         if (toolCalls.length === 0) {
+          const actable = mode === 'agent' || mode === 'debug';
+          const looksLikePromise = actable && !nudgedThisTurn && this.looksLikeUnfulfilledPromise(textContent || rest);
+
+          if (looksLikePromise) {
+            nudgedThisTurn = true;
+            state.conversationHistory.push({ role: 'assistant', content: fullResponse });
+            state.conversationHistory.push({
+              role: 'user',
+              content:
+                'You described what you will do but did NOT emit any <tool_call> block. Prose is not action. ' +
+                'Emit the required <tool_call> blocks RIGHT NOW to actually perform the work. ' +
+                'Do not narrate, do not restate the plan — just emit the tool_call blocks.',
+            });
+            onEvent({ type: 'note', content: 'Nudging: assistant described but did not act; retrying.' });
+            continue; // skip "done" exit; loop again with the nudge in place
+          }
+
           state.conversationHistory.push({ role: 'assistant', content: fullResponse });
           onEvent({ type: 'done', content: textContent || fullResponse });
           return;
@@ -233,6 +253,32 @@ export class AgentLoop {
 
   abort(): void {
     this.abortController?.abort();
+  }
+
+  /**
+   * Heuristic: did the assistant describe a future action without emitting a tool_call?
+   *
+   * Looks for first-person future-tense commitment phrases ("I'll create", "Let me",
+   * "I will proceed", "I'll now begin", …) that typically precede work but, in this
+   * turn, were not followed by any <tool_call>. Only checked in agent/debug modes.
+   */
+  private looksLikeUnfulfilledPromise(text: string): boolean {
+    if (!text || text.length < 3) return false;
+    // If the text already contains a tool_call tag the parser should have caught it;
+    // if we got here there's none. Proceed with pattern match.
+    const promisePatterns = [
+      /\bI[' ]?ll\b/i,                      // I'll / Ill
+      /\bI will\b/i,
+      /\bI[' ]?m going to\b/i,
+      /\blet me\b/i,
+      /\bwe[' ]?ll\b/i,                     // we'll
+      /\bi[' ]?ll (start|begin|proceed|now|create|write|build|make|add|fix|update)\b/i,
+      /\bstarting (now|with|by)\b/i,
+      /\bnext,? i[' ]?ll\b/i,
+      /\bmoving (on|forward|ahead)\b/i,
+      /\bi[' ]?ll (outline|plan|prepare)\b/i,
+    ];
+    return promisePatterns.some(re => re.test(text));
   }
 }
 

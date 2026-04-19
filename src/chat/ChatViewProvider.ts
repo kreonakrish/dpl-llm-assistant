@@ -88,6 +88,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
           case 'requestState':
             await this.sendState();
             break;
+          case 'refreshModels':
+            vscode.commands.executeCommand('dpl-assistant.refreshModels');
+            break;
           case 'configureTools':
             vscode.commands.executeCommand('dpl-assistant.configureTools');
             break;
@@ -125,6 +128,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
     });
 
     setTimeout(() => this.sendState(), 150);
+  }
+
+  /** Called externally (e.g. by the refreshModels command) to re-send state. */
+  refreshState(): void {
+    void this.sendState();
   }
 
   refreshContext(): void {
@@ -411,8 +419,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       '.rfile .rbtn:hover{background:var(--vscode-toolbar-hoverBackground);opacity:1}',
       '.rfile .rbtn.ok{color:var(--vscode-testing-iconPassed)}',
       '.rfile .rbtn.no{color:var(--vscode-errorForeground)}',
-      // Plan widget (todo checklist)
-      '.plan{display:none;border-bottom:1px solid var(--vscode-panel-border);background:var(--vscode-sideBarSectionHeader-background,var(--vscode-editor-background));flex-shrink:0;font-size:12px}',
+      // Plan widget (todo checklist) — pinned between messages and input
+      '.plan{display:none;border-top:1px solid var(--vscode-panel-border);background:var(--vscode-sideBarSectionHeader-background,var(--vscode-editor-background));flex-shrink:0;font-size:12px;max-height:240px;overflow-y:auto}',
       '.plan.show{display:block}',
       '.plan-hdr{display:flex;align-items:center;gap:6px;padding:5px 10px;cursor:pointer;user-select:none}',
       '.plan-hdr:hover{background:var(--vscode-toolbar-hoverBackground)}',
@@ -430,6 +438,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       '.pstep.prog{color:var(--vscode-foreground)}',
       '.pstep.prog .pi{color:var(--vscode-textLink-foreground)}',
       '.pstep.cancel{opacity:.5;text-decoration:line-through;color:var(--vscode-errorForeground)}',
+      '.pstep.prog{animation:pstep-pulse 1.4s ease-in-out infinite}',
+      '@keyframes pstep-pulse{0%,100%{opacity:1}50%{opacity:.65}}',
       // Notes (compactor etc.)
       '.note{margin:6px 0;padding:4px 8px;font-size:11px;color:var(--vscode-descriptionForeground);background:var(--vscode-editor-background);border-left:2px solid var(--vscode-textLink-foreground);border-radius:3px;opacity:.85}',
       // Live thinking stream
@@ -454,7 +464,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       // Stats bar
       '<div class="statsbar" id="statsbar"></div>',
 
-      // Plan widget
+      // Messages
+      '<div id="msgs">',
+      '  <div class="welcome"><div class="wav">D</div><div>Hi! How can I help you today?</div></div>',
+      '</div>',
+
+      // Plan widget (pinned between messages and input — above context chips)
       '<div class="plan" id="plan">',
       '  <div class="plan-hdr" id="planHdr">',
       '    <span class="plan-caret">\u25B8</span>',
@@ -463,11 +478,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       '    <span class="plan-bar"><span class="plan-bar-fill" id="planBar"></span></span>',
       '  </div>',
       '  <div class="plan-body" id="planBody"></div>',
-      '</div>',
-
-      // Messages
-      '<div id="msgs">',
-      '  <div class="welcome"><div class="wav">D</div><div>Hi! How can I help you today?</div></div>',
       '</div>',
 
       // Context chips
@@ -500,6 +510,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       '  <select class="sel" id="provSelect" title="LLM System"></select>',
       '  <span style="opacity:.3">&#8226;</span>',
       '  <select class="sel" id="modelSelect" title="Model"></select>',
+      '  <button class="ib" id="refreshModelsBtn" title="Refresh models" style="font-size:11px;padding:1px 4px">&#8635;</button>',
       '  <span class="sp"></span>',
       '</div>',
 
@@ -544,6 +555,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       // Provider and model change handlers
       'provSelect.onchange=function(){V.postMessage({command:"changeProvider",value:provSelect.value})};',
       'modelSelect.onchange=function(){V.postMessage({command:"changeModel",value:modelSelect.value})};',
+      'document.getElementById("refreshModelsBtn").onclick=function(){V.postMessage({command:"refreshModels"})};',
       '',
       'function doSend(){',
       '  var t=inp.value.trim();if(!t||running)return;',
@@ -628,25 +640,29 @@ export class ChatViewProvider implements vscode.WebviewViewProvider {
       '  msgs.scrollTop=msgs.scrollHeight;',
       '}',
       '',
-      // Plan widget
+      // Plan widget (pinned top) + inline plan card (per-turn)
       'planHdr.onclick=function(){planEl.classList.toggle("open")};',
-      'function renderPlan(plan){',
-      '  if(!plan||!plan.steps||plan.steps.length===0){planEl.classList.remove("show","open");planBody.innerHTML="";planSum.textContent="";planBar.style.width="0%";return}',
-      '  var steps=plan.steps;',
-      '  var done=0,prog=0;',
-      '  steps.forEach(function(s){if(s.status==="completed")done++;else if(s.status==="in_progress")prog++});',
-      '  var pct=steps.length?Math.round((done/steps.length)*100):0;',
-      '  planBar.style.width=pct+"%";',
-      '  var active=steps.find(function(s){return s.status==="in_progress"});',
-      '  planSum.textContent=(active?active.text:(done===steps.length?"All steps complete":steps.length+" step"+(steps.length>1?"s":"")))+" \u00b7 "+done+"/"+steps.length;',
+      'function stepsHtml(steps){',
       '  var html="";',
       '  steps.forEach(function(s,i){',
       '    var cls=s.status==="completed"?"done":s.status==="in_progress"?"prog":s.status==="cancelled"?"cancel":"";',
       '    var icon=s.status==="completed"?"\u2713":s.status==="in_progress"?"\u25B6":s.status==="cancelled"?"\u2717":"\u25CB";',
       '    html+="<div class=\\"pstep "+cls+"\\"><span class=\\"pi\\">"+icon+"</span><span>"+(i+1)+". "+esc(s.text)+"</span></div>";',
       '  });',
-      '  planBody.innerHTML=html;',
-      '  planEl.classList.add("show");',
+      '  return html;',
+      '}',
+      '',
+      'function renderPlan(plan){',
+      '  if(!plan||!plan.steps||plan.steps.length===0){planEl.classList.remove("show","open");planBody.innerHTML="";planSum.textContent="";planBar.style.width="0%";return}',
+      '  var steps=plan.steps;',
+      '  var done=0;',
+      '  steps.forEach(function(s){if(s.status==="completed")done++});',
+      '  var pct=steps.length?Math.round((done/steps.length)*100):0;',
+      '  planBar.style.width=pct+"%";',
+      '  var active=steps.find(function(s){return s.status==="in_progress"});',
+      '  planSum.textContent=(active?active.text:(done===steps.length?"All steps complete":steps.length+" step"+(steps.length>1?"s":"")))+" \u00b7 "+done+"/"+steps.length;',
+      '  planBody.innerHTML=stepsHtml(steps);',
+      '  planEl.classList.add("show","open");',
       '}',
       '',
       'function addNote(c){var d=document.createElement("div");d.className="note";d.textContent=c;msgs.appendChild(d);msgs.scrollTop=msgs.scrollHeight}',

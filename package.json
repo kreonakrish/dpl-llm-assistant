@@ -2,7 +2,7 @@
   "name": "dpl-llm-assistant",
   "displayName": "DPL LLM Assistant",
   "description": "AI-powered coding assistant with agentic capabilities — connects to your own LLM deployment or GitHub Copilot",
-  "version": "0.2.3",
+  "version": "0.2.7",
   "publisher": "dpl",
   "license": "MIT",
   "repository": {
@@ -80,6 +80,10 @@
       {
         "command": "dpl-assistant.configureTools",
         "title": "DPL: Configure Tools"
+      },
+      {
+        "command": "dpl-assistant.refreshModels",
+        "title": "DPL: Refresh Model List"
       }
     ],
     "menus": {
