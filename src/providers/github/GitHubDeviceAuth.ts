@@ -13,13 +13,27 @@ interface CopilotToken {
   expires_at: number;
 }
 
+type AuthSource = 'vscode' | 'device';
+
 export class GitHubDeviceAuth {
   private static readonly OAUTH_TOKEN_KEY = 'dpl-assistant.github.oauthToken';
+  private static readonly AUTH_SOURCE_KEY = 'dpl-assistant.github.authSource';
   private static readonly DEFAULT_CLIENT_ID = 'Iv1.b507a08c87ecfe98'; // VS Code GitHub Auth client ID
+  private static readonly VSCODE_AUTH_SCOPES = ['read:user'];
 
   private copilotToken?: CopilotToken;
 
-  constructor(private context: vscode.ExtensionContext) {}
+  constructor(private context: vscode.ExtensionContext) {
+    // Invalidate our cached Copilot token if the user signs out of GitHub in VS Code —
+    // otherwise we'd keep using a token derived from a revoked OAuth session.
+    context.subscriptions.push(
+      vscode.authentication.onDidChangeSessions(async (e) => {
+        if (e.provider.id !== 'github') return;
+        const source = await this.context.secrets.get(GitHubDeviceAuth.AUTH_SOURCE_KEY);
+        if (source === 'vscode') this.copilotToken = undefined;
+      }),
+    );
+  }
 
   private getClientId(): string {
     const config = vscode.workspace.getConfiguration('dpl-assistant');
@@ -32,6 +46,26 @@ export class GitHubDeviceAuth {
   }
 
   async getOAuthToken(): Promise<string> {
+    const source = (await this.context.secrets.get(GitHubDeviceAuth.AUTH_SOURCE_KEY)) as AuthSource | undefined;
+
+    // When the user signed in via VS Code's GitHub provider, refresh the token from
+    // the live session so we pick up any rotation VS Code has done silently.
+    if (source === 'vscode') {
+      try {
+        const session = await vscode.authentication.getSession(
+          'github',
+          GitHubDeviceAuth.VSCODE_AUTH_SCOPES,
+          { createIfNone: false, silent: true },
+        );
+        if (session?.accessToken) {
+          await this.context.secrets.store(GitHubDeviceAuth.OAUTH_TOKEN_KEY, session.accessToken);
+          return session.accessToken;
+        }
+      } catch {
+        // Fall through to stored token.
+      }
+    }
+
     return (await this.context.secrets.get(GitHubDeviceAuth.OAUTH_TOKEN_KEY)) || '';
   }
 
@@ -76,10 +110,40 @@ export class GitHubDeviceAuth {
   }
 
   /**
-   * Run the GitHub Device Authorization Flow.
-   * Opens a browser for the user to authenticate.
+   * Authenticate with GitHub. Tries VS Code's built-in GitHub auth provider first
+   * (EMU / SAML-SSO aware, no code-entry UX), then falls back to the device code
+   * flow if that path is unavailable or the user cancels.
    */
   async authenticate(): Promise<void> {
+    try {
+      const session = await vscode.authentication.getSession(
+        'github',
+        GitHubDeviceAuth.VSCODE_AUTH_SCOPES,
+        { createIfNone: true },
+      );
+      if (session?.accessToken) {
+        await this.context.secrets.store(GitHubDeviceAuth.OAUTH_TOKEN_KEY, session.accessToken);
+        await this.context.secrets.store(GitHubDeviceAuth.AUTH_SOURCE_KEY, 'vscode');
+        this.copilotToken = undefined;
+        vscode.window.showInformationMessage('Signed in to GitHub via VS Code.');
+        return;
+      }
+    } catch (err: any) {
+      const msg = err?.message || String(err);
+      // User cancelled the VS Code prompt — respect that, don't silently fall back.
+      if (/cancel/i.test(msg)) throw new Error('GitHub sign-in cancelled.');
+      console.log(`[dpl] VS Code GitHub auth failed, falling back to device flow: ${msg}`);
+    }
+
+    await this.authenticateDeviceFlow();
+  }
+
+  /**
+   * GitHub OAuth Device Authorization Flow. Kept as a fallback for environments
+   * where VS Code's built-in provider is unavailable (e.g. future IntelliJ port,
+   * standalone CLI, or org policies that block the provider).
+   */
+  async authenticateDeviceFlow(): Promise<void> {
     const clientId = this.getClientId();
 
     // Step 1: Request device code
@@ -152,6 +216,7 @@ export class GitHubDeviceAuth {
               GitHubDeviceAuth.OAUTH_TOKEN_KEY,
               tokenData.access_token,
             );
+            await this.context.secrets.store(GitHubDeviceAuth.AUTH_SOURCE_KEY, 'device');
             this.copilotToken = undefined; // Force refresh
             vscode.window.showInformationMessage('Successfully signed in to GitHub!');
             return;
@@ -180,6 +245,7 @@ export class GitHubDeviceAuth {
 
   async clearToken(): Promise<void> {
     await this.context.secrets.delete(GitHubDeviceAuth.OAUTH_TOKEN_KEY);
+    await this.context.secrets.delete(GitHubDeviceAuth.AUTH_SOURCE_KEY);
     this.copilotToken = undefined;
   }
 
