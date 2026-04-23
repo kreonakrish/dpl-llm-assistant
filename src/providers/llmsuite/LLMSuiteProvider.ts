@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import { ILLMProvider } from '../ILLMProvider';
 import { LLMSuiteAuth } from './LLMSuiteAuth';
 import { parseSSEStream } from '../sseParser';
+import { httpFetch } from '../../util/httpFetch';
 import { ModelInfo, ChatRequest, ChatResponse, StreamCallback } from '../../types';
 
 const MODELS_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
@@ -63,7 +64,7 @@ export class LLMSuiteProvider implements ILLMProvider {
     if (!token) throw new Error('No token');
 
     const url = `${baseUrl.replace(/\/$/, '')}/models`;
-    const response = await fetch(url, {
+    const response = await httpFetch(url, {
       method: 'GET',
       headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
     });
@@ -117,7 +118,7 @@ export class LLMSuiteProvider implements ILLMProvider {
       max_tokens: request.maxTokens ?? 4096,
     };
 
-    const response = await fetch(url, {
+    const response = await httpFetch(url, {
       method: 'POST',
       headers: {
         'Authorization': `Bearer ${token}`,
@@ -167,7 +168,7 @@ export class LLMSuiteProvider implements ILLMProvider {
       stream: true,
     };
 
-    const response = await fetch(url, {
+    const response = await httpFetch(url, {
       method: 'POST',
       headers: {
         'Authorization': `Bearer ${token}`,

@@ -1,5 +1,6 @@
 import { ChildProcess, spawn } from 'child_process';
 import { EventEmitter } from 'events';
+import { httpFetch } from '../util/httpFetch';
 
 export interface MCPToolDefinition {
   name: string;
@@ -92,7 +93,7 @@ export class MCPClient extends EventEmitter {
     this.sseUrl = this.config.url;
 
     // Connect to SSE endpoint to get the message URL
-    const response = await fetch(this.sseUrl, {
+    const response = await httpFetch(this.sseUrl, {
       headers: { 'Accept': 'text/event-stream' },
     });
 
@@ -206,7 +207,7 @@ export class MCPClient extends EventEmitter {
       if (this.config.transport === 'stdio' && this.process?.stdin) {
         this.process.stdin.write(JSON.stringify(request) + '\n');
       } else if (this.config.transport === 'sse' && this.sseMessageUrl) {
-        fetch(this.sseMessageUrl, {
+        httpFetch(this.sseMessageUrl, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(request),
@@ -237,7 +238,7 @@ export class MCPClient extends EventEmitter {
     if (this.config.transport === 'stdio' && this.process?.stdin) {
       this.process.stdin.write(JSON.stringify(notification) + '\n');
     } else if (this.config.transport === 'sse' && this.sseMessageUrl) {
-      await fetch(this.sseMessageUrl, {
+      await httpFetch(this.sseMessageUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(notification),

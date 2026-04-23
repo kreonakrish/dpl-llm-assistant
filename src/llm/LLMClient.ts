@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import { AuthManager } from './AuthManager';
+import { httpFetch } from '../util/httpFetch';
 
 export interface ChatMessage {
   role: 'system' | 'user' | 'assistant';
@@ -59,7 +60,7 @@ export class LLMClient {
       ...(request.conversationId && { conversation_id: request.conversationId }),
     };
 
-    const response = await fetch(url, {
+    const response = await httpFetch(url, {
       method: 'POST',
       headers: {
         'Authorization': `Bearer ${token}`,
@@ -110,7 +111,7 @@ export class LLMClient {
       ...(request.conversationId && { conversation_id: request.conversationId }),
     };
 
-    const response = await fetch(url, {
+    const response = await httpFetch(url, {
       method: 'POST',
       headers: {
         'Authorization': `Bearer ${token}`,

@@ -2,7 +2,7 @@
   "name": "dpl-llm-assistant",
   "displayName": "DPL LLM Assistant",
   "description": "AI-powered coding assistant with agentic capabilities — connects to your own LLM deployment or GitHub Copilot",
-  "version": "0.2.8",
+  "version": "0.2.9",
   "publisher": "dpl",
   "license": "MIT",
   "repository": {
@@ -242,5 +242,7 @@
     "webpack": "^5.89.0",
     "webpack-cli": "^5.1.4"
   },
-  "dependencies": {}
+  "dependencies": {
+    "undici": "^6.21.0"
+  }
 }

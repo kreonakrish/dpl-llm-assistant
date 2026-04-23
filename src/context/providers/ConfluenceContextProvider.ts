@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import { IContextProvider, ContextContent } from '../IContextProvider';
+import { httpFetch } from '../../util/httpFetch';
 
 /**
  * Fetches page content from Confluence.
@@ -39,7 +40,7 @@ export class ConfluenceContextProvider implements IContextProvider {
       url = `${config.baseUrl}/rest/api/content?spaceKey=${encodeURIComponent(spaceKey)}&title=${encodeURIComponent(title)}&expand=body.storage`;
     }
 
-    const response = await fetch(url, {
+    const response = await httpFetch(url, {
       headers: { 'Accept': 'application/json' },
     });
 

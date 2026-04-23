@@ -1,4 +1,5 @@
 import { IContextProvider, ContextContent } from '../IContextProvider';
+import { httpFetch } from '../../util/httpFetch';
 
 /**
  * Fetches content from web URLs.
@@ -18,7 +19,7 @@ export class WebContextProvider implements IContextProvider {
   }
 
   async fetch(reference: string): Promise<ContextContent> {
-    const response = await fetch(reference, {
+    const response = await httpFetch(reference, {
       headers: {
         'User-Agent': 'DPL-LLM-Assistant/0.1.0',
         'Accept': 'text/html, text/plain, application/json, */*',

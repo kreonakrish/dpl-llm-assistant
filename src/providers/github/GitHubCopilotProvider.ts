@@ -1,6 +1,7 @@
 import { ILLMProvider } from '../ILLMProvider';
 import { GitHubDeviceAuth } from './GitHubDeviceAuth';
 import { parseSSEStream } from '../sseParser';
+import { httpFetch } from '../../util/httpFetch';
 import { ModelInfo, ChatRequest, ChatResponse, StreamCallback } from '../../types';
 
 const COPILOT_CHAT_URL = 'https://api.githubcopilot.com/chat/completions';
@@ -53,7 +54,7 @@ export class GitHubCopilotProvider implements ILLMProvider {
 
   private async fetchLiveModels(): Promise<ModelInfo[]> {
     const token = await this.auth.getCopilotToken();
-    const response = await fetch(COPILOT_MODELS_URL, {
+    const response = await httpFetch(COPILOT_MODELS_URL, {
       method: 'GET',
       headers: {
         'Authorization': `Bearer ${token}`,
@@ -119,7 +120,7 @@ export class GitHubCopilotProvider implements ILLMProvider {
       max_tokens: request.maxTokens ?? 4096,
     };
 
-    const response = await fetch(COPILOT_CHAT_URL, {
+    const response = await httpFetch(COPILOT_CHAT_URL, {
       method: 'POST',
       headers: {
         'Authorization': `Bearer ${token}`,
@@ -163,7 +164,7 @@ export class GitHubCopilotProvider implements ILLMProvider {
       stream: true,
     };
 
-    const response = await fetch(COPILOT_CHAT_URL, {
+    const response = await httpFetch(COPILOT_CHAT_URL, {
       method: 'POST',
       headers: {
         'Authorization': `Bearer ${token}`,

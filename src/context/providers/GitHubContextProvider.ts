@@ -1,4 +1,5 @@
 import { IContextProvider, ContextContent } from '../IContextProvider';
+import { httpFetch } from '../../util/httpFetch';
 
 /**
  * Fetches file/folder content from GitHub repositories.
@@ -37,7 +38,7 @@ export class GitHubContextProvider implements IContextProvider {
       headers['Authorization'] = `token ${this.token}`;
     }
 
-    const response = await fetch(url, { headers });
+    const response = await httpFetch(url, { headers });
 
     if (!response.ok) {
       throw new Error(`GitHub API error ${response.status}: ${await response.text()}`);

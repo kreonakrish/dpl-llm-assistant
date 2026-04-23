@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { httpFetch } from '../../util/httpFetch';
 
 interface DeviceCodeResponse {
   device_code: string;
@@ -84,7 +85,7 @@ export class GitHubDeviceAuth {
     }
 
     // Exchange OAuth token for Copilot session token
-    const response = await fetch('https://api.github.com/copilot_internal/v2/token', {
+    const response = await httpFetch('https://api.github.com/copilot_internal/v2/token', {
       headers: {
         'Authorization': `token ${oauthToken}`,
         'Accept': 'application/json',
@@ -147,7 +148,7 @@ export class GitHubDeviceAuth {
     const clientId = this.getClientId();
 
     // Step 1: Request device code
-    const deviceResponse = await fetch('https://github.com/login/device/code', {
+    const deviceResponse = await httpFetch('https://github.com/login/device/code', {
       method: 'POST',
       headers: {
         'Accept': 'application/json',
@@ -195,7 +196,7 @@ export class GitHubDeviceAuth {
 
           await this.sleep(interval * 1000);
 
-          const tokenResponse = await fetch('https://github.com/login/oauth/access_token', {
+          const tokenResponse = await httpFetch('https://github.com/login/oauth/access_token', {
             method: 'POST',
             headers: {
               'Accept': 'application/json',

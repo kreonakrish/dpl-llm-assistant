@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import { IContextProvider, ContextContent } from '../IContextProvider';
+import { httpFetch } from '../../util/httpFetch';
 
 /**
  * Fetches file content from Bitbucket Server/Data Center.
@@ -35,7 +36,7 @@ export class BitbucketContextProvider implements IContextProvider {
       ? `${config.baseUrl}/rest/api/1.0/projects/${project}/repos/${repo}/browse/${filePath}`
       : `${config.baseUrl}/rest/api/1.0/projects/${project}/repos/${repo}/files/`;
 
-    const response = await fetch(url, {
+    const response = await httpFetch(url, {
       headers: { 'Accept': 'application/json' },
     });
 
